@@ -178,7 +178,8 @@ class PPOAgent:
         self.ema_updates: int = 0
         self.ema_policy_state: dict[str, torch.Tensor] | None = None
         self.sync_inference_net()
-        self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self.base_lr, eps=1e-5)
+        self._optimizer: torch.optim.Optimizer | None = None
+        self._pending_optimizer_state: dict[str, object] | None = None
 
         self.total_updates = 0
         self.last_loss = 0.0
@@ -217,6 +218,25 @@ class PPOAgent:
         self._rb_rewards: torch.Tensor | None = None
         self._rb_dones: torch.Tensor | None = None
         self._rb_values: torch.Tensor | None = None
+
+    @property
+    def optimizer(self) -> torch.optim.Optimizer:
+        if self._optimizer is None:
+            self._optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self.base_lr, eps=1e-5)
+            if isinstance(self._pending_optimizer_state, dict) and self._pending_optimizer_state:
+                pending = self._pending_optimizer_state
+                self._pending_optimizer_state = None
+                try:
+                    self._optimizer.load_state_dict(pending)
+                    move_optimizer_state(self._optimizer, self.device)
+                except Exception:
+                    self._optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self.base_lr, eps=1e-5)
+        return self._optimizer
+
+    @optimizer.setter
+    def optimizer(self, value: torch.optim.Optimizer) -> None:
+        self._optimizer = value
+        self._pending_optimizer_state = None
 
     def _global_best_fill(self) -> float:
         """Максимальная достигнутая заполненность по всем размерам карт (монотонный индикатор зрелости политики)."""
@@ -701,7 +721,8 @@ class PPOAgent:
             self.ema_policy_state = {k: v.to(self.device) for k, v in self.ema_policy_state.items()}
         with self._inference_lock:
             self.inference_net = self.inference_net.to(self.device)
-        move_optimizer_state(self.optimizer, self.device)
+        if self._optimizer is not None:
+            move_optimizer_state(self._optimizer, self.device)
 
     @torch.inference_mode()
     def select_action(
@@ -1128,9 +1149,15 @@ class PPOAgent:
 
     def export_checkpoint(self) -> dict[str, object]:
         policy_cpu = {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in self.online_net.state_dict().items()}
+        if self._optimizer is not None:
+            opt_state: object = self._optimizer.state_dict()
+        elif isinstance(self._pending_optimizer_state, dict):
+            opt_state = self._pending_optimizer_state
+        else:
+            opt_state = {}
         payload: dict[str, object] = {
             "policy_net": policy_cpu,
-            "optimizer": self.optimizer.state_dict(),
+            "optimizer": opt_state,
             "total_updates": int(self.total_updates),
             "last_loss": float(self.last_loss),
             "last_policy_loss": float(self.last_policy_loss),
@@ -1161,12 +1188,17 @@ class PPOAgent:
         policy_state = payload.get("policy_net")
         load_matching_state(self.online_net, policy_state if isinstance(policy_state, dict) else None)
         optimizer_state = payload.get("optimizer")
-        if isinstance(optimizer_state, dict):
-            try:
-                self.optimizer.load_state_dict(optimizer_state)
-                move_optimizer_state(self.optimizer, self.device)
-            except Exception:
-                self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self.base_lr, eps=1e-5)
+        if isinstance(optimizer_state, dict) and optimizer_state:
+            if self._optimizer is None:
+                self._pending_optimizer_state = optimizer_state
+            else:
+                try:
+                    self._optimizer.load_state_dict(optimizer_state)
+                    move_optimizer_state(self._optimizer, self.device)
+                except Exception:
+                    self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self.base_lr, eps=1e-5)
+        else:
+            self._pending_optimizer_state = None
         self.total_updates = int(payload.get("total_updates", 0) or 0)
         self.last_loss = float(payload.get("last_loss", 0.0) or 0.0)
         self.last_policy_loss = float(payload.get("last_policy_loss", 0.0) or 0.0)

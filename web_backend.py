@@ -383,7 +383,8 @@ class SnakeWebBackend:
         self.running = False
         self._update_frame_cache()
 
-        self._preload_native_agent_slots(blocking=True)
+        # Не блокируем запуск HTTP-сервера предзагрузкой неактивного агента и прогревом AdamW
+        self._preload_native_agent_slots(blocking=False)
         # Прогреваем Numba batch=1 инференс PPO до gc.freeze(), чтобы исключить компиляцию на первом кадре
         if isinstance(self.agent, PPOAgent):
             try:
@@ -395,6 +396,24 @@ class SnakeWebBackend:
         self.ppo_thread = threading.Thread(target=self._ppo_training_loop, daemon=True)
         self.thread.start()
         self.ppo_thread.start()
+        self._start_background_optimizer_warmup()
+
+    def _start_background_optimizer_warmup(self) -> None:
+        """Фоновый прогрев ленивого AdamW после старта HTTP, чтобы клик «Обучение» был мгновенным."""
+        def _warmup() -> None:
+            if self.stop_event.wait(timeout=0.35):
+                return
+            agent_ref = self.agent
+            if agent_ref is None or self.stop_event.is_set():
+                return
+            try:
+                with self.ppo_worker_lock, self.agent_lock:
+                    if not self.stop_event.is_set() and self.agent is agent_ref:
+                        _ = agent_ref.optimizer
+            except Exception:
+                return
+
+        threading.Thread(target=_warmup, daemon=True, name="snake-opt-warmup").start()
 
     @contextmanager
     def _pause_ppo_worker(self) -> Iterator[None]:
@@ -677,7 +696,7 @@ class SnakeWebBackend:
         self.running = False
         self.game = SnakeEnv(board_size=self.game.board_size)
         if not self._load_active_aux_stats():
-            self._clear_runtime_review_state()
+            self._reset_aux_stats()
         self._reset_environment_state()
         self.last_state = self._current_observation()
         _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
@@ -1586,6 +1605,11 @@ class SnakeWebBackend:
                         maxlen=DECISION_STATS_WINDOW
                     )
 
+        # Выравниваем счётчик эпизодов с суммой зафиксированных итогов, чтобы не было исторического расхождения
+        deaths_total = sum(int(v) for v in self.decision_stats["deaths"]["all"].values())
+        if deaths_total > 0 and self.episode_counter != deaths_total:
+            self.episode_counter = deaths_total
+
     def _aux_stats_payload(self) -> dict[str, Any]:
         return self._pack_aux_stats()
 
@@ -1844,7 +1868,7 @@ class SnakeWebBackend:
                 current_board_size = self.game.board_size
                 self.game = SnakeEnv(board_size=current_board_size)
                 if not self._load_active_aux_stats():
-                    self._clear_runtime_review_state()
+                    self._reset_aux_stats()
                 self.fitness_ema = 0.0
                 self._reset_environment_state()
             return True, "ok"
@@ -2751,16 +2775,14 @@ class SnakeWebBackend:
                         self.running = bool(self.smart_agent.loaded)
                         self.game = SnakeEnv(board_size=self.game.board_size)
                         if not self._load_active_aux_stats():
-                            # У smart-режима может не быть собственного сохранённого слота статистики.
-                            # В этом случае не обнуляем глобальную историю/счётчики, а очищаем
-                            # только runtime-обзор, чтобы не затирать последние значения в store.
-                            self._clear_runtime_review_state()
+                            # У нового smart-слота ещё нет своей статистики — начинаем с нуля, не наследуя счётчик PPO/DQN
+                            self._reset_aux_stats()
                         self.fitness_ema = 0.0
                     elif value == "ai":
                         self.game = SnakeEnv(board_size=self.game.board_size)
                         self.running = True
                         if switching_agent_mode and not self._load_active_aux_stats():
-                            self._clear_runtime_review_state()
+                            self._reset_aux_stats()
                     self.last_state = self._current_observation()
                     _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
             elif command == "set_agent_kind":

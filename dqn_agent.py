@@ -376,8 +376,29 @@ class DQNAgent:
         self.target_net.load_state_dict(self.online_net.state_dict())
         self.target_net.eval()
 
-        self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=learning_rate)
+        self._init_lr = float(learning_rate)
+        self._optimizer: torch.optim.Optimizer | None = None
+        self._pending_optimizer_state: dict[str, object] | None = None
         self.replay_buffer = ReplayBuffer(buffer_size)
+
+    @property
+    def optimizer(self) -> torch.optim.Optimizer:
+        if self._optimizer is None:
+            self._optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self._init_lr)
+            if isinstance(self._pending_optimizer_state, dict) and self._pending_optimizer_state:
+                pending = self._pending_optimizer_state
+                self._pending_optimizer_state = None
+                try:
+                    self._optimizer.load_state_dict(pending)
+                    move_optimizer_state(self._optimizer, self.device)
+                except Exception:
+                    self._optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self._init_lr)
+        return self._optimizer
+
+    @optimizer.setter
+    def optimizer(self, value: torch.optim.Optimizer) -> None:
+        self._optimizer = value
+        self._pending_optimizer_state = None
 
     def _array_to_float_tensor(self, values: np.ndarray) -> torch.Tensor:
         if not isinstance(values, np.ndarray):
@@ -560,15 +581,22 @@ class DQNAgent:
         self.device = device
         self.online_net = self.online_net.to(device)
         self.target_net = self.target_net.to(device)
-        move_optimizer_state(self.optimizer, device)
+        if self._optimizer is not None:
+            move_optimizer_state(self._optimizer, device)
 
     def export_checkpoint(self) -> dict[str, object]:
         online_state = {key: value.detach().to(device="cpu", dtype=torch.float32) for key, value in self.online_net.state_dict().items()}
         target_state = {key: value.detach().to(device="cpu", dtype=torch.float32) for key, value in self.target_net.state_dict().items()}
+        if self._optimizer is not None:
+            opt_state: object = self._optimizer.state_dict()
+        elif isinstance(self._pending_optimizer_state, dict):
+            opt_state = self._pending_optimizer_state
+        else:
+            opt_state = {}
         return {
             "online_net": online_state,
             "target_net": target_state,
-            "optimizer": self.optimizer.state_dict(),
+            "optimizer": opt_state,
             "arch_meta": {
                 "signal_count": self.global_signal_count,
                 "frame_stack": self.frame_stack,
@@ -585,12 +613,17 @@ class DQNAgent:
         if matched > 0 and target_matched == 0:
             self.target_net.load_state_dict(self.online_net.state_dict())
         optimizer_state = payload.get("optimizer")
-        if isinstance(optimizer_state, dict):
-            try:
-                self.optimizer.load_state_dict(optimizer_state)
-                move_optimizer_state(self.optimizer, self.device)
-            except Exception:
-                self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=0.0008)
+        if isinstance(optimizer_state, dict) and optimizer_state:
+            if self._optimizer is None:
+                self._pending_optimizer_state = optimizer_state
+            else:
+                try:
+                    self._optimizer.load_state_dict(optimizer_state)
+                    move_optimizer_state(self._optimizer, self.device)
+                except Exception:
+                    self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self._init_lr)
+        else:
+            self._pending_optimizer_state = None
 
 
 def filter_dqn_random_action(

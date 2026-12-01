@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import webbrowser
 
 # Пытаемся импортировать быстрый упаковщик JSON
 try:
@@ -309,6 +310,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--force-cpu", action="store_true")
     parser.add_argument("--allow-gpu", action="store_true")
+    parser.add_argument("--open-browser", action="store_true")
     return parser.parse_args()
 
 
@@ -373,7 +375,10 @@ def main(
     handler = partial(SnakeRequestHandler, directory=str(STATIC_ROOT))
     server = SnakeHTTPServer((args.host, args.port), handler, backend)
 
-    print(f"Snake backend: http://{args.host}:{args.port} | Device: {backend.device_kind}")
+    url = f"http://{args.host}:{args.port}"
+    print(f"Snake backend: {url} | Device: {backend.device_kind}")
+    if getattr(args, "open_browser", False):
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
     try:
         server.serve_forever()

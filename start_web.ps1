@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$BackendHost = "127.0.0.1",
     [int]$Port = 8000,
     [switch]$ForceCpu,
@@ -41,9 +41,29 @@ $script:PythonExecutable = $null
 $script:UsePyLauncher = $false
 
 # ---- Функции ----
+function Test-PortOpen {
+    param([string]$HostName, [int]$TargetPort, [int]$TimeoutMs = 80)
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $iar = $client.BeginConnect($HostName, $TargetPort, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return $false }
+        $client.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($client) { try { $client.Close() } catch {} }
+    }
+}
+
 function Test-BackendHealthy {
     param([string]$TargetUrl)
     try {
+        $uri = [System.Uri]$TargetUrl
+        if (-not (Test-PortOpen -HostName $uri.Host -TargetPort $uri.Port -TimeoutMs 80)) {
+            return $false
+        }
         $response = Invoke-WebRequest -Uri $TargetUrl -UseBasicParsing -TimeoutSec 1
         return $response.StatusCode -eq 200
     } catch { return $false }
@@ -55,11 +75,13 @@ function Get-PythonLaunch {
         [string]$BackendHost,
         [int]$BackendPort,
         [bool]$UseForceCpu,
-        [bool]$UseAllowGpu
+        [bool]$UseAllowGpu,
+        [bool]$OpenBrowser = $false
     )
     $arguments = @($ScriptPath, "--host", $BackendHost, "--port", "$BackendPort")
     if ($UseForceCpu) { $arguments += "--force-cpu" }
     if ($UseAllowGpu) { $arguments += "--allow-gpu" }
+    if ($OpenBrowser) { $arguments += "--open-browser" }
 
     if (-not $script:PythonExecutable) {
         $venvPython = Join-Path $ProjectRoot "venv\Scripts\python.exe"
@@ -88,7 +110,7 @@ function Get-PythonLaunch {
 }
 
 function Wait-BackendHealthy {
-    param([string]$TargetUrl, [int]$Attempts = 30, [int]$DelayMilliseconds = 200)
+    param([string]$TargetUrl, [int]$Attempts = 60, [int]$DelayMilliseconds = 100)
     for ($i = 0; $i -lt $Attempts; $i++) {
         Start-Sleep -Milliseconds $DelayMilliseconds
         if (Test-BackendHealthy -TargetUrl $TargetUrl) { return $true }
@@ -180,27 +202,17 @@ if ($Detached) {
     return
 }
 
-if (-not $NoBrowser) {
-    $browserScript = {
-        param($TargetHealthUrl, $TargetUrl)
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 300
-            try {
-                $r = Invoke-WebRequest -Uri $TargetHealthUrl -UseBasicParsing -TimeoutSec 1
-                if ($r.StatusCode -eq 200) { Start-Process $TargetUrl | Out-Null; return }
-            } catch {}
-        }
-    }
-    Start-Job -ScriptBlock $browserScript -ArgumentList $HealthUrl, $Url | Out-Null
-}
-
 Write-Host "Backend will run in this console. Close this console or press Ctrl+C to stop it."
 Push-Location $ProjectRoot
 try {
+    $isFirstLaunch = $true
     do {
         if (Test-Path $RestartFlagFile) { Remove-Item -LiteralPath $RestartFlagFile -Force -ErrorAction SilentlyContinue }
+        $openNow = (-not $NoBrowser) -and $isFirstLaunch
+        $isFirstLaunch = $false
+        $runLaunch = Get-PythonLaunch -ScriptPath $BackendScript -BackendHost $BackendHost -BackendPort $Port -UseForceCpu $ForceCpu.IsPresent -UseAllowGpu $AllowGpu.IsPresent -OpenBrowser $openNow
         $env:SNAKE_RESTART_IN_PARENT = "1"
-        & $launch.FilePath @($launch.Arguments)
+        & $runLaunch.FilePath @($runLaunch.Arguments)
         $exitCode = $LASTEXITCODE
         Remove-Item Env:SNAKE_RESTART_IN_PARENT -ErrorAction SilentlyContinue
         $restartRequested = ($exitCode -eq 42) -or (Test-Path $RestartFlagFile)
