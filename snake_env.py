@@ -257,21 +257,44 @@ class SnakeEnv:
 
     def relative_move_risks(self) -> dict[str, dict[str, float]]:
         signals = self.get_extra_signals()
+        areas = self.get_ppo_area_ratios()
+        board_cells = self.board_size * self.board_size
+        snake_len = len(self.snake)
+        head_x, head_y = self.snake[0]
+        food_x, food_y = self.food
+
+        def _space_tight_fast(rel_act: int) -> float:
+            if float(signals[8 + rel_act]) >= 0.5:
+                return 1.0
+            abs_dir = relative_to_absolute(self.direction, rel_act)
+            mx, my = DIRECTIONS[abs_dir]
+            will_eat = (head_x + mx == food_x) and (head_y + my == food_y)
+            new_len = snake_len + (1 if will_eat else 0)
+            free_cells = board_cells - new_len
+            threshold = min(max(6, new_len - 6), free_cells)
+            if threshold <= 0:
+                return 0.0
+            ar = float(areas[rel_act])
+            if ar >= 0.999999:
+                return 0.0
+            space_size = int(round(ar * max(1, free_cells)))
+            return 1.0 if space_size < threshold else 0.0
+
         return {
             "forward": {
                 "danger": float(signals[8]),
                 "tail_blocked": float(signals[15]),
-                "space_tight": self._is_space_tight_after_relative_action(0),
+                "space_tight": _space_tight_fast(0),
             },
             "left": {
                 "danger": float(signals[9]),
                 "tail_blocked": float(signals[16]),
-                "space_tight": self._is_space_tight_after_relative_action(1),
+                "space_tight": _space_tight_fast(1),
             },
             "right": {
                 "danger": float(signals[10]),
                 "tail_blocked": float(signals[17]),
-                "space_tight": self._is_space_tight_after_relative_action(2),
+                "space_tight": _space_tight_fast(2),
             },
         }
 

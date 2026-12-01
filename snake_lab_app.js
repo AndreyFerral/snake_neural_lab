@@ -275,7 +275,7 @@ class SnakeLabApp {
       return;
     }
     this.state = this.state ? this.mergeFrameState(frameState, this.state) : frameState;
-    applyRuntimeReasonConfig(this.state);
+    applyRuntimeReasonConfig(frameState);
     this.stateDetailsFresh = false;
     this.ingestGameFrame(this.state);
     this.updateGameHeaderMeta();
@@ -696,6 +696,11 @@ class SnakeLabApp {
       const detailPayloadMs = liveTraining ? LIVE_DETAIL_PAYLOAD_MS : DETAIL_PAYLOAD_MS;
       const shouldFetchNetwork = Boolean(options.forceNetwork) || (this.shouldUseNetworkVisuals() && (!previousNetwork || !this.state?.running || now - this.lastNetworkPayloadAt >= networkPayloadMs));
       const shouldFetchDetails = Boolean(options.forceDetails) || !previousState || !this.state?.running || now - this.lastDetailPayloadAt >= detailPayloadMs;
+      // При подключённом SSE во время живого обучения кадры и stats уже идут потоком — не делаем пустой /api/state?network=0&details=0
+      if (this.sseConnected && liveTraining && !shouldFetchNetwork && !shouldFetchDetails) {
+        this.isFetching = false;
+        return;
+      }
       const nextState = await apiJson(`/api/state?network=${shouldFetchNetwork ? "1" : "0"}&details=${shouldFetchDetails ? "1" : "0"}`, { timeoutMs: 3500 });
       if (!nextState.network && previousNetwork) nextState.network = previousNetwork;
       else if (nextState.network) this.lastNetworkPayloadAt = now;
@@ -1359,7 +1364,8 @@ class SnakeLabApp {
       : { snake: rawSnake, interpolated: false };
     const food = game.food;
     const eatenFoodTrail = game.eaten_food_trail ?? [];
-    const occupiedBody = new Set(rawSnake.slice(1).map((segment) => `${segment.x}:${segment.y}`));
+    const showTrail = !this.state.training && eatenFoodTrail.length > 0;
+    const occupiedBody = showTrail ? new Set(rawSnake.slice(1).map((segment) => `${segment.x}:${segment.y}`)) : null;
 
     SnakeRenderers.drawSnakeScene(
       ctx,
@@ -1370,8 +1376,8 @@ class SnakeLabApp {
         boardPadding: 18,
         skipFrame: true,
         interpolated,
-        showTrail: !this.state.training,
-        trailOptions: { guard: (marker) => occupiedBody.has(`${marker.x}:${marker.y}`) },
+        showTrail,
+        trailOptions: occupiedBody ? { guard: (marker) => occupiedBody.has(`${marker.x}:${marker.y}`) } : undefined,
         headOptions: { direction: game.direction }
       }
     );

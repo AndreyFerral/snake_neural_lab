@@ -17,7 +17,7 @@ except Exception:  # pragma: no cover - fallback when numba is unavailable
         return _decorator
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def compute_signals_and_ego_numba(
     n: int,
     snake_xy: np.ndarray,
@@ -849,3 +849,144 @@ def compute_signals_and_ego_numba(
 
 
 _EMPTY_TAIL_TRACK = np.empty((0, 2), dtype=np.int32)
+
+
+@njit(cache=True, nogil=True)
+def ppo_map_forward_single_numba(
+    signals: np.ndarray,
+    ego_map: np.ndarray,
+    c1_w: np.ndarray,
+    c1_b: np.ndarray,
+    c2_w: np.ndarray,
+    c2_b: np.ndarray,
+    mp_w: np.ndarray,
+    mp_b: np.ndarray,
+    ah1_w: np.ndarray,
+    ah1_b: np.ndarray,
+    ah2_w: np.ndarray,
+    ah2_b: np.ndarray,
+    out_w: np.ndarray,
+    out_b: np.ndarray,
+    ch1_w: np.ndarray,
+    ch1_b: np.ndarray,
+    ch2_w: np.ndarray,
+    ch2_b: np.ndarray,
+    val_w: np.ndarray,
+    val_b: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Сверхбыстрый batch=1 forward для PPOMapNetwork без PyTorch OpenMP и без Python GIL."""
+    in_c = ego_map.shape[0]
+    h = ego_map.shape[1]
+    w = ego_map.shape[2]
+    c1_out = c1_w.shape[0]
+    c2_out = c2_w.shape[0]
+
+    # Conv1: kernel=3x3, padding=1, stride=1 + ReLU
+    conv1 = np.empty((c1_out, h, w), dtype=np.float32)
+    for oc in range(c1_out):
+        bias = c1_b[oc]
+        for y in range(h):
+            for x in range(w):
+                acc = bias
+                for ic in range(in_c):
+                    for ky in range(3):
+                        iy = y + ky - 1
+                        if iy < 0 or iy >= h:
+                            continue
+                        for kx in range(3):
+                            ix = x + kx - 1
+                            if ix < 0 or ix >= w:
+                                continue
+                            acc += c1_w[oc, ic, ky, kx] * ego_map[ic, iy, ix]
+                conv1[oc, y, x] = acc if acc > 0.0 else 0.0
+
+    # Conv2: kernel=3x3, padding=0, stride=2 + ReLU -> flattened
+    oh = (h - 3) // 2 + 1
+    ow = (w - 3) // 2 + 1
+    flat_len = c2_out * oh * ow
+    flat = np.empty(flat_len, dtype=np.float32)
+    fidx = 0
+    for oc in range(c2_out):
+        bias = c2_b[oc]
+        for oy in range(oh):
+            iy0 = oy * 2
+            for ox in range(ow):
+                ix0 = ox * 2
+                acc = bias
+                for ic in range(c1_out):
+                    for ky in range(3):
+                        iy = iy0 + ky
+                        for kx in range(3):
+                            acc += c2_w[oc, ic, ky, kx] * conv1[ic, iy, ix0 + kx]
+                flat[fidx] = acc if acc > 0.0 else 0.0
+                fidx += 1
+
+    # map_proj + tanh
+    mf_dim = mp_w.shape[0]
+    map_feat = np.empty(mf_dim, dtype=np.float32)
+    for i in range(mf_dim):
+        acc = mp_b[i]
+        for j in range(flat_len):
+            acc += mp_w[i, j] * flat[j]
+        map_feat[i] = np.tanh(acc)
+
+    # fused = concat(signals, map_feat)
+    sig_dim = signals.shape[0]
+    fused_dim = sig_dim + mf_dim
+    fused = np.empty(fused_dim, dtype=np.float32)
+    for i in range(sig_dim):
+        fused[i] = signals[i]
+    for i in range(mf_dim):
+        fused[sig_dim + i] = map_feat[i]
+
+    # Actor branch: h1 -> h2 -> logits
+    ah1_dim = ah1_w.shape[0]
+    actor_h1 = np.empty(ah1_dim, dtype=np.float32)
+    for i in range(ah1_dim):
+        acc = ah1_b[i]
+        for j in range(fused_dim):
+            acc += ah1_w[i, j] * fused[j]
+        actor_h1[i] = np.tanh(acc)
+
+    ah2_dim = ah2_w.shape[0]
+    actor_h2 = np.empty(ah2_dim, dtype=np.float32)
+    for i in range(ah2_dim):
+        acc = ah2_b[i]
+        for j in range(ah1_dim):
+            acc += ah2_w[i, j] * actor_h1[j]
+        actor_h2[i] = np.tanh(acc)
+
+    out_dim = out_w.shape[0]
+    logits = np.empty(out_dim, dtype=np.float32)
+    for i in range(out_dim):
+        acc = out_b[i]
+        for j in range(ah2_dim):
+            acc += out_w[i, j] * actor_h2[j]
+        logits[i] = acc
+
+    # Critic branch: h1 -> h2 -> value
+    ch1_dim = ch1_w.shape[0]
+    critic_h1 = np.empty(ch1_dim, dtype=np.float32)
+    for i in range(ch1_dim):
+        acc = ch1_b[i]
+        for j in range(fused_dim):
+            acc += ch1_w[i, j] * fused[j]
+        critic_h1[i] = np.tanh(acc)
+
+    ch2_dim = ch2_w.shape[0]
+    critic_h2 = np.empty(ch2_dim, dtype=np.float32)
+    for i in range(ch2_dim):
+        acc = ch2_b[i]
+        for j in range(ch1_dim):
+            acc += ch2_w[i, j] * critic_h1[j]
+        critic_h2[i] = np.tanh(acc)
+
+    val_dim = val_w.shape[0]
+    value = np.empty(val_dim, dtype=np.float32)
+    for i in range(val_dim):
+        acc = val_b[i]
+        for j in range(ch2_dim):
+            acc += val_w[i, j] * critic_h2[j]
+        value[i] = acc
+
+    return map_feat, actor_h1, actor_h2, critic_h1, critic_h2, logits, value

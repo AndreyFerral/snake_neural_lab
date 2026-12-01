@@ -163,45 +163,56 @@ def build_connection_payload(
 ) -> list[dict[str, float | int]]:
     if weights.ndim != 2 or weights.shape[0] < to_values.size or weights.shape[1] < from_values.size:
         return []
-
-    important_from = sorted(top_indices(from_values, from_count))
-    important_to = sorted(top_indices(to_values, to_count))
-
-    candidates: list[tuple[float, int, int, float]] = []
-    for to_index in important_to:
-        for from_index in important_from:
-            weight = float(weights[to_index, from_index])
-            influence = abs(weight * float(from_values[from_index]) * float(to_values[to_index]))
-            candidates.append((influence, from_index, to_index, weight))
-
-    if not candidates:
+    if from_values.size == 0 or to_values.size == 0 or limit <= 0:
         return []
 
-    max_influence = max(c[0] for c in candidates)
-    if max_influence > 0.0:
-        candidates = [((inf / max_influence) ** 1.4 * 0.5, fi, ti, w) for inf, fi, ti, w in candidates]
+    imp_from = np.sort(np.argsort(np.abs(from_values))[-from_count:])
+    imp_to = np.sort(np.argsort(np.abs(to_values))[-to_count:])
+    if imp_from.size == 0 or imp_to.size == 0:
+        return []
+
+    w_sub = np.asarray(weights[np.ix_(imp_to, imp_from)], dtype=np.float32)
+    f_sub = np.asarray(from_values[imp_from], dtype=np.float32)
+    t_sub = np.asarray(to_values[imp_to], dtype=np.float32)
+    raw_inf = np.abs(w_sub * t_sub[:, None] * f_sub[None, :])
+
+    flat_inf = raw_inf.ravel()
+    flat_w = w_sub.ravel()
+    max_inf = float(flat_inf.max()) if flat_inf.size else 0.0
+    if max_inf > 0.0:
+        scaled_inf = ((flat_inf / max_inf) ** 1.4) * 0.5
+    else:
+        scaled_inf = flat_inf
+
+    n_from = int(imp_from.size)
+    order = np.argsort(-scaled_inf, kind="mergesort")
+    top_order = order[:limit]
 
     payload: list[dict[str, float | int]] = []
-    ranked = sorted(candidates, reverse=True)
-    for influence, from_index, to_index, weight in ranked[:limit]:
-        if influence <= 0.05:
-            continue
+    for flat_idx in top_order:
+        inf_val = float(scaled_inf[flat_idx])
+        if inf_val <= 0.05:
+            break
+        ti = int(imp_to[int(flat_idx) // n_from])
+        fi = int(imp_from[int(flat_idx) % n_from])
         payload.append({
-            "from_index": from_index,
-            "to_index": to_index,
-            "weight": weight,
-            "influence": influence,
+            "from_index": fi,
+            "to_index": ti,
+            "weight": float(flat_w[flat_idx]),
+            "influence": inf_val,
         })
 
-    if not payload and ranked:
+    if not payload and flat_w.size:
         fallback_count = max(6, min(limit, limit // 3))
-        fallback = sorted(ranked, key=lambda item: abs(item[3]), reverse=True)[:fallback_count]
-        for influence, from_index, to_index, weight in fallback:
+        fb_order = np.argsort(-np.abs(flat_w), kind="mergesort")[:fallback_count]
+        for flat_idx in fb_order:
+            ti = int(imp_to[int(flat_idx) // n_from])
+            fi = int(imp_from[int(flat_idx) % n_from])
             payload.append({
-                "from_index": from_index,
-                "to_index": to_index,
-                "weight": weight,
-                "influence": max(0.05, influence),
+                "from_index": fi,
+                "to_index": ti,
+                "weight": float(flat_w[flat_idx]),
+                "influence": max(0.05, float(scaled_inf[flat_idx])),
             })
 
     return payload

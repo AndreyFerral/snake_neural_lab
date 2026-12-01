@@ -43,6 +43,7 @@ from dqn_agent import (
     move_optimizer_state,
 )
 from networks import PPOMapNetwork
+from snake_bfs_numba import NUMBA_AVAILABLE, ppo_map_forward_single_numba
 from snake_env import relative_to_absolute
 
 PPO_NUM_ENVS = 16
@@ -171,6 +172,7 @@ class PPOAgent:
             hidden2=self.hidden2,
         ).to(self.device)
         self._inference_lock = threading.Lock()
+        self._fast_infer_weights: tuple[np.ndarray, ...] | None = None
         self.ema_tau: float = float(PPO_EMA_TAU)
         self.ema_updates: int = 0
         self.ema_policy_state: dict[str, torch.Tensor] | None = None
@@ -442,6 +444,60 @@ class PPOAgent:
                     self.ema_policy_state[k] = v.detach().to(device=self.device).clone()
             self.ema_updates += 1
 
+    def _pack_fast_infer_weights(self, state_dict: dict[str, torch.Tensor]) -> tuple[np.ndarray, ...] | None:
+        keys = (
+            "map_conv.0.weight", "map_conv.0.bias",
+            "map_conv.2.weight", "map_conv.2.bias",
+            "map_proj.weight", "map_proj.bias",
+            "hidden1_layer.weight", "hidden1_layer.bias",
+            "hidden2_layer.weight", "hidden2_layer.bias",
+            "output.weight", "output.bias",
+            "critic_hidden1_layer.weight", "critic_hidden1_layer.bias",
+            "critic_hidden2_layer.weight", "critic_hidden2_layer.bias",
+            "value_head.weight", "value_head.bias",
+        )
+        try:
+            return tuple(
+                np.ascontiguousarray(state_dict[k].detach().to(device="cpu", dtype=torch.float32).numpy())
+                for k in keys
+            )
+        except Exception:
+            return None
+
+    def fast_graph_weights(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Возвращает lock-free копии матриц весов для визуализации графа без PyTorch."""
+        w = self._fast_infer_weights
+        if w is None or len(w) < 18:
+            return None
+        # indices: 6=hidden1_layer.weight, 8=hidden2_layer.weight, 10=output.weight, 16=value_head.weight
+        return w[6], w[8], w[10], w[16]
+
+    def _masked_policy_logits_np(self, logits_np: np.ndarray, sig_np: np.ndarray) -> np.ndarray:
+        n_act = len(MODEL_ACTION_LABELS)
+        dangers = sig_np[DANGER_START_IDX : DANGER_START_IDX + n_act]
+        valid = dangers < 0.5
+        if not np.any(valid):
+            valid = np.ones(n_act, dtype=np.bool_)
+        adjusted = logits_np.astype(np.float32, copy=True)
+        eff_bias = self.effective_tail_bias()
+        if eff_bias != 0.0 and sig_np.size >= TAIL_BLOCKED_START_IDX + n_act:
+            tail_blocked = sig_np[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
+            safe_and_tail_ok = valid & (~tail_blocked)
+            if np.any(safe_and_tail_ok):
+                penalize = valid & tail_blocked
+                adjusted[penalize] -= float(eff_bias)
+        adjusted[~valid] = -1e9
+        return adjusted
+
+    @staticmethod
+    def _softmax_np(x: np.ndarray) -> np.ndarray:
+        shifted = x.astype(np.float64) - float(np.max(x))
+        ex = np.exp(shifted)
+        total = float(np.sum(ex))
+        if total <= 0.0 or not np.isfinite(total):
+            return np.full(x.shape, 1.0 / max(1, x.size), dtype=np.float32)
+        return (ex / total).astype(np.float32)
+
     def sync_inference_net(self) -> None:
         source_state = (
             self.ema_policy_state
@@ -449,15 +505,17 @@ class PPOAgent:
             else self.online_net.state_dict()
         )
         state = {k: v.detach().to(device=self.device).clone() for k, v in source_state.items()}
+        packed = self._pack_fast_infer_weights(state)
         with self._inference_lock:
             self.inference_net.load_state_dict(state)
             self.inference_net.eval()
+        self._fast_infer_weights = packed
 
     def _pick_eval_action(
         self,
         probs_np: np.ndarray,
-        sig_t: torch.Tensor,
-        masked_logits: torch.Tensor | None = None,
+        sig_t: torch.Tensor | np.ndarray,
+        masked_logits: torch.Tensor | np.ndarray | None = None,
         hunger_ratio: float | None = None,
     ) -> tuple[int, bool, int]:
         greedy_action = int(np.argmax(probs_np))
@@ -472,19 +530,26 @@ class PPOAgent:
                     temp = t_val
                     min_prob = p_val
                     break
+        elif isinstance(sig_t, np.ndarray):
+            if sig_t.size > HUNGER_CRITICAL_IDX and float(sig_t[HUNGER_CRITICAL_IDX]) > 0.5:
+                temp = PPO_CRIT_HUNGER_TEMP
+                min_prob = PPO_HUNGRY_SAMPLE_MIN_PROB
         elif sig_t.shape[1] > HUNGER_CRITICAL_IDX and float(sig_t[0, HUNGER_CRITICAL_IDX].item()) > 0.5:
             temp = PPO_CRIT_HUNGER_TEMP
             min_prob = PPO_HUNGRY_SAMPLE_MIN_PROB
 
         if temp > 0.0:
             if masked_logits is not None and temp > 1.0:
-                scaled_np = (
-                    torch.softmax(masked_logits / float(temp), dim=-1)[0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    .astype(np.float64)
-                )
+                if isinstance(masked_logits, np.ndarray):
+                    scaled_np = self._softmax_np(masked_logits / float(temp)).astype(np.float64)
+                else:
+                    scaled_np = (
+                        torch.softmax(masked_logits / float(temp), dim=-1)[0]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
             else:
                 scaled_np = probs_np.astype(np.float64)
             filtered = np.where(scaled_np >= min_prob, scaled_np, 0.0)
@@ -504,7 +569,26 @@ class PPOAgent:
         ego_map: np.ndarray | None = None,
         hunger_ratio: float | None = None,
     ) -> tuple[int, np.ndarray, bool, int]:
-        """Неблокирующий выбор хода для плавного показа поля и инференса EMA."""
+        """Неблокирующий выбор хода для плавного показа поля и инференса EMA без OpenMP-конкуренции."""
+        w = self._fast_infer_weights
+        if NUMBA_AVAILABLE and w is not None:
+            sig_np = np.ascontiguousarray(state, dtype=np.float32).ravel()
+            if ego_map is None:
+                map_np = np.zeros((self.map_channels, self.map_size, self.map_size), dtype=np.float32)
+            else:
+                map_np = np.ascontiguousarray(ego_map, dtype=np.float32)
+                if map_np.ndim == 4:
+                    map_np = map_np[0]
+            if sig_np.size == self.global_signal_count and map_np.shape == (self.map_channels, self.map_size, self.map_size):
+                _, _, _, _, _, logits_np, val_np = ppo_map_forward_single_numba(sig_np, map_np, *w)
+                masked_np = self._masked_policy_logits_np(logits_np, sig_np)
+                probs_np = self._softmax_np(masked_np)
+                self.last_value = float(val_np[0]) if val_np.size else 0.0
+                action, was_random, greedy_action = self._pick_eval_action(
+                    probs_np, sig_np, masked_np, hunger_ratio=hunger_ratio
+                )
+                return action, probs_np, was_random, greedy_action
+
         sig_t = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
         map_t = (
             torch.as_tensor(ego_map, dtype=torch.float32, device=self.device).unsqueeze(0)
@@ -899,6 +983,30 @@ class PPOAgent:
         use_inference_net: bool = False,
     ) -> dict[str, np.ndarray]:
         if use_inference_net:
+            w = self._fast_infer_weights
+            if NUMBA_AVAILABLE and w is not None:
+                sig_np = np.ascontiguousarray(state, dtype=np.float32).ravel()
+                if ego_map is None:
+                    map_np = np.zeros((self.map_channels, self.map_size, self.map_size), dtype=np.float32)
+                else:
+                    map_np = np.ascontiguousarray(ego_map, dtype=np.float32)
+                    if map_np.ndim == 4:
+                        map_np = map_np[0]
+                if sig_np.size == self.global_signal_count and map_np.shape == (self.map_channels, self.map_size, self.map_size):
+                    map_feat, ah1, ah2, _ch1, ch2, logits_np, val_np = ppo_map_forward_single_numba(sig_np, map_np, *w)
+                    masked_np = self._masked_policy_logits_np(logits_np, sig_np)
+                    probs_np = self._softmax_np(masked_np)
+                    self.last_value = float(val_np[0]) if val_np.size else 0.0
+                    return {
+                        "input": sig_np.copy(),
+                        "map_features": map_feat,
+                        "hidden1": ah1,
+                        "hidden2": ah2,
+                        "critic_hidden2": ch2,
+                        "output": probs_np,
+                        "value": val_np,
+                    }
+
             with self._inference_lock, torch.no_grad():
                 net = self.inference_net
                 net.eval()

@@ -29,6 +29,18 @@ STATIC_ROOT = Path(__file__).resolve().parent
 RUNTIME_DIR = STATIC_ROOT / ".runtime"
 PID_PATH = RUNTIME_DIR / ".web_backend.pid"
 
+_STATIC_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+_STATIC_FILE_CACHE: dict[Path, tuple[int, int, str, bytes]] = {}
+_STATIC_CACHE_LOCK = threading.Lock()
+
 def log_perf(event: str, elapsed_ms: float, **fields: Any) -> None:
     return
 
@@ -139,6 +151,51 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
             return
 
+    def _try_serve_cached_static(self, url_path: str) -> bool:
+        rel_path = "index.html" if url_path == "/" else url_path.lstrip("/")
+        if not rel_path or ".." in rel_path or "/" in rel_path or "\\" in rel_path:
+            return False
+        ext = Path(rel_path).suffix.lower()
+        content_type = _STATIC_CONTENT_TYPES.get(ext)
+        if content_type is None:
+            return False
+
+        root = Path(self.directory).resolve()
+        file_path = (root / rel_path).resolve()
+        if file_path.parent != root:
+            return False
+        try:
+            st = file_path.stat()
+        except OSError:
+            return False
+        if not file_path.is_file():
+            return False
+
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        cached = _STATIC_FILE_CACHE.get(file_path)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            raw = cached[3]
+        else:
+            try:
+                raw = file_path.read_bytes()
+            except OSError:
+                return False
+            with _STATIC_CACHE_LOCK:
+                if len(_STATIC_FILE_CACHE) > 32:
+                    _STATIC_FILE_CACHE.clear()
+                _STATIC_FILE_CACHE[file_path] = (mtime_ns, size, content_type, raw)
+
+        self.send_response_only(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
+        return True
+
     def do_GET(self) -> None:
         # Прямой роутинг для частого запроса кадров без парсинга URL и повторной сериализации JSON
         if self.path == "/api/frame":
@@ -179,6 +236,9 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
                     self.wfile.write(encoded)
                 else:
                     self._send_json({"ok": False, "error": "Log file not found. Complete at least one episode."})
+                return
+
+            if self._try_serve_cached_static(parsed.path):
                 return
 
             if parsed.path == "/":

@@ -145,6 +145,7 @@ def safe_hunger_budget_for(score: int, board_size: int) -> float:
 # =========================================================================
 GLOBAL_SIGNAL_COUNT = len(GLOBAL_SIGNAL_LABELS)
 PPO_SIGNAL_COUNT = len(PPO_SIGNAL_LABELS)
+ALL_SIGNAL_SHORT_LABELS: dict[str, str] = {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT_LABELS}
 # Подпись меняется автоматически при изменении количества сигналов или размеров слоёв
 ARCH_SIGNATURE = f"sig_{GLOBAL_SIGNAL_COUNT}_{HIDDEN_LAYER_1}_{HIDDEN_LAYER_2}"
 PPO_ARCH_SIGNATURE = (
@@ -383,6 +384,12 @@ class SnakeWebBackend:
         self._update_frame_cache()
 
         self._preload_native_agent_slots(blocking=True)
+        # Прогреваем Numba batch=1 инференс PPO до gc.freeze(), чтобы исключить компиляцию на первом кадре
+        if isinstance(self.agent, PPOAgent):
+            try:
+                self.agent.select_showcase_action(self.last_state, ego_map=self.game.get_egocentric_map())
+            except Exception:
+                pass
         _freeze_gc_permanent_objects()
         self.thread = threading.Thread(target=self._simulation_loop, daemon=True)
         self.ppo_thread = threading.Thread(target=self._ppo_training_loop, daemon=True)
@@ -772,6 +779,10 @@ class SnakeWebBackend:
                         if new_best_policy or did_update or has_victory:
                             # Не сбрасываем троттлинг SAVE_THROTTLE_SECONDS на каждой победе (при ~90% winrate это 1 сохранение/сек)
                             self._schedule_save(urgent=new_best_policy)
+                # Снимаем снапшот чекпоинта PPO прямо в ppo_thread между optimize() — без гонки с optimizer.step()
+                # и без задержек в потоке игрового поля _simulation_loop
+                if did_update or new_best_policy:
+                    self._flush_ppo_save_from_worker(agent_ref)
 
             speed = int(self.speed)
             if speed < 32:
@@ -1621,7 +1632,17 @@ class SnakeWebBackend:
     ) -> None:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         self._save_active_context()
-        torch.save(checkpoint_payload, checkpoint_path)
+        tmp_ckpt = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+        for attempt in range(4):
+            try:
+                torch.save(checkpoint_payload, tmp_ckpt)
+                tmp_ckpt.replace(checkpoint_path)
+                break
+            except OSError:
+                if attempt == 3:
+                    torch.save(checkpoint_payload, checkpoint_path)
+                else:
+                    time.sleep(0.03)
         store = load_aux_stats_store()
         models = store.setdefault("models", {})
         if isinstance(models, dict):
@@ -1667,20 +1688,10 @@ class SnakeWebBackend:
             elif self._next_save_at <= 0:
                 self._next_save_at = time.perf_counter() + SAVE_THROTTLE_SECONDS
 
-    def _flush_pending_save(self) -> bool:
-        with self.lock:
-            if not self._pending_save or self._save_in_flight:
-                return False
-            now = time.perf_counter()
-            if self._next_save_at > 0 and now < self._next_save_at:
-                return False
-            self._pending_save = False
-            self._next_save_at = 0.0
-            payloads = self._capture_save_payloads()
-            if payloads is None:
-                return False
-            self._save_in_flight = True
-
+    def _submit_save_payloads(
+        self,
+        payloads: tuple[Path, dict[str, object], str, dict[str, object]],
+    ) -> None:
         def _bg_save() -> None:
             try:
                 self._write_save_payloads(*payloads)
@@ -1692,6 +1703,61 @@ class SnakeWebBackend:
         except RuntimeError:
             self._save_in_flight = False
             self._write_save_payloads(*payloads)
+
+    def _flush_ppo_save_from_worker(self, agent_ref: DQNAgent | PPOAgent | None) -> bool:
+        """Безопасное сохранение PPO из ppo_thread между optimize() без блокировки _simulation_loop."""
+        if not self.persistence_enabled or not isinstance(agent_ref, PPOAgent):
+            return False
+        if not self._pending_save or self._save_in_flight:
+            return False
+        now = time.perf_counter()
+        if self._next_save_at > 0 and now < self._next_save_at:
+            return False
+
+        # Снимаем веса/оптимизатор вне self.lock (в этом потоке optimize() сейчас не идёт)
+        checkpoint_payload = agent_ref.export_checkpoint()
+        checkpoint_payload["arch_signature"] = PPO_ARCH_SIGNATURE
+
+        with self.lock:
+            if (
+                not self.persistence_enabled
+                or not self._pending_save
+                or self._save_in_flight
+                or self.agent is not agent_ref
+                or self.agent_kind != "ppo"
+            ):
+                return False
+            self._pending_save = False
+            self._next_save_at = 0.0
+            payloads = (
+                self._checkpoint_path(),
+                checkpoint_payload,
+                self._active_aux_stats_key(),
+                self._aux_stats_payload(),
+            )
+            self._save_in_flight = True
+
+        self._submit_save_payloads(payloads)
+        return True
+
+    def _flush_pending_save(self) -> bool:
+        with self.lock:
+            if not self._pending_save or self._save_in_flight:
+                return False
+            # Во время активного обучения PPO сохранения снимает ppo_thread между optimize()
+            if self.running and self.training and self.agent_kind == "ppo":
+                return False
+            now = time.perf_counter()
+            if self._next_save_at > 0 and now < self._next_save_at:
+                return False
+            self._pending_save = False
+            self._next_save_at = 0.0
+            payloads = self._capture_save_payloads()
+            if payloads is None:
+                return False
+            self._save_in_flight = True
+
+        self._submit_save_payloads(payloads)
         return True
 
     def _load_state(self, *, force_cpu: bool) -> bool:
@@ -1891,27 +1957,32 @@ class SnakeWebBackend:
             hidden2_value_connections: list[dict[str, float | int]] = []
 
             try:
-                with agent._inference_lock:
-                    w_in_h1 = (
-                        net.hidden1_layer.weight.detach()[:, : len(input_values)].cpu().numpy().copy()
-                        if hasattr(net, "hidden1_layer")
-                        else None
-                    )
-                    w_h1_h2 = (
-                        net.hidden2_layer.weight.detach().cpu().numpy().copy()
-                        if (hasattr(net, "hidden1_layer") and hasattr(net, "hidden2_layer"))
-                        else None
-                    )
-                    w_out = (
-                        net.output.weight.detach().cpu().numpy().copy()
-                        if hasattr(net, "output")
-                        else None
-                    )
-                    w_val = (
-                        net.value_head.weight.detach().cpu().numpy().copy()
-                        if hasattr(net, "value_head")
-                        else None
-                    )
+                fast_w = agent.fast_graph_weights()
+                if fast_w is not None:
+                    w_h1_full, w_h1_h2, w_out, w_val = fast_w
+                    w_in_h1 = w_h1_full[:, : len(input_values)]
+                else:
+                    with agent._inference_lock:
+                        w_in_h1 = (
+                            net.hidden1_layer.weight.detach()[:, : len(input_values)].cpu().numpy().copy()
+                            if hasattr(net, "hidden1_layer")
+                            else None
+                        )
+                        w_h1_h2 = (
+                            net.hidden2_layer.weight.detach().cpu().numpy().copy()
+                            if (hasattr(net, "hidden1_layer") and hasattr(net, "hidden2_layer"))
+                            else None
+                        )
+                        w_out = (
+                            net.output.weight.detach().cpu().numpy().copy()
+                            if hasattr(net, "output")
+                            else None
+                        )
+                        w_val = (
+                            net.value_head.weight.detach().cpu().numpy().copy()
+                            if hasattr(net, "value_head")
+                            else None
+                        )
 
                 if w_in_h1 is not None:
                     input_hidden1_connections = build_connection_payload(
@@ -2256,9 +2327,6 @@ class SnakeWebBackend:
             "stats": self._stats_payload(),
             "action_scores": q_values_list,
             "q_values": q_values_list,
-            "reason_labels": dict(REASON_LABELS),
-            "signal_labels": {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT_LABELS},
-            "terminal_reasons": list(TERMINAL_REASONS),
         }
 
     def _update_frame_cache(self) -> None:
@@ -2438,7 +2506,7 @@ class SnakeWebBackend:
                 "q_values": self.last_q_values.tolist(),
                 "network": network_payload,
                 "reason_labels": dict(REASON_LABELS),
-                "signal_labels": {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT_LABELS},
+                "signal_labels": ALL_SIGNAL_SHORT_LABELS,
                 "terminal_reasons": list(TERMINAL_REASONS),
             }
             if include_details:
