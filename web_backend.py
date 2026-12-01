@@ -2630,7 +2630,7 @@ class SnakeWebBackend:
 
         started_at = time.perf_counter()
         victory_score = board_size * board_size - 3
-        max_steps_cap = board_size * board_size * 25
+        max_steps_cap = board_size * board_size * 80
         scores: list[int] = []
         wins = 0
         completed_eps = 0
@@ -2649,7 +2649,7 @@ class SnakeWebBackend:
                     h_ratio = float(env.steps_without_food) / max(
                         1.0, float(safe_hunger_budget_for(env.score, env.board_size))
                     )
-                    act, _, _, _ = eval_agent.select_best_action(sig, ego_map=ego, hunger_ratio=h_ratio)
+                    act, _, _, _ = eval_agent.select_showcase_action(sig, ego_map=ego, hunger_ratio=h_ratio)
                 elif eval_kind == "smart":
                     act, _, _, _ = eval_agent.select_action(env)
                 else:

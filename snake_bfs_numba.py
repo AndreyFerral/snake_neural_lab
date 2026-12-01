@@ -407,10 +407,11 @@ def compute_signals_and_ego_numba(
             if fast_ok:
                 free_cells_ratio = board_cells - new_len
                 if free_cells_ratio < 1:
-                    free_cells_ratio = 1
-                ar_v = float(1 + empty_after) / float(free_cells_ratio)
-                if ar_v > 1.0:
                     ar_v = 1.0
+                else:
+                    ar_v = float(empty_after) / float(free_cells_ratio)
+                    if ar_v > 1.0:
+                        ar_v = 1.0
                 pt_v = 0.0
                 if next_idx == tail_target_idx or blk[tail_target_idx] == 0:
                     has_tail_path = True
@@ -490,10 +491,11 @@ def compute_signals_and_ego_numba(
 
                 free_cells_ratio = board_cells - new_len
                 if free_cells_ratio < 1:
-                    free_cells_ratio = 1
-                ar_v = float(1 + reach_nbs) / float(free_cells_ratio)
-                if ar_v > 1.0:
                     ar_v = 1.0
+                else:
+                    ar_v = float(reach_nbs) / float(free_cells_ratio)
+                    if ar_v > 1.0:
+                        ar_v = 1.0
                 if will_eat:
                     pt_v = 0.0
                 else:

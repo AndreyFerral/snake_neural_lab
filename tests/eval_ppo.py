@@ -219,7 +219,7 @@ def evaluate_ppo(
         env = SnakeEnv(board_size=board_size)
         env.reset(return_obs=False)
         trace: list[dict[str, Any]] = []
-        ep_cap = max_steps_cap or (board_size * board_size * 40)
+        ep_cap = max_steps_cap or (board_size * board_size * 80)
 
         while not env.done and env.step_count < ep_cap:
             t_env0 = time.perf_counter()

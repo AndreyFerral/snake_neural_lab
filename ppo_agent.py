@@ -69,7 +69,7 @@ PPO_REWARD_SCALE = 0.1
 PPO_BEST_WINDOW = 30
 PPO_BEST_MIN_EPISODES = 20
 PPO_FAILURE_MIN_SCORE = 25
-PPO_FAILURE_MIN_FILL = 0.25
+PPO_FAILURE_MIN_FILL = 0.10
 PPO_FAILURE_ENDGAME_FILL = 0.80
 PPO_FAILURE_BUFFER_MAXLEN = 64
 PPO_FAILURE_ENDGAME_MAXLEN = 32
@@ -1576,9 +1576,8 @@ class ParallelPPORunner:
         weights = []
         for item in items:
             if isinstance(item, dict) and "state" in item and isinstance(item["state"], dict):
-                fill = float(item.get("fill", 0.3))
                 fails = int(item.get("fails", 0))
-                weights.append(max(0.05, (fill * fill) / (1.0 + 0.5 * fails)))
+                weights.append(max(0.05, 1.0 / (1.0 + 0.5 * fails)))
             else:
                 weights.append(0.25)
         chosen = random.choices(items, weights=weights, k=1)[0]
@@ -1829,16 +1828,7 @@ class ParallelPPORunner:
                 else:
                     board_cells = max(1, int(env.board_size) * int(env.board_size))
                     fill_ratio = float(int(env.score) + 3) / float(board_cells)
-                    best_by_board = getattr(agent, "best_fill_by_board", None)
-                    if isinstance(best_by_board, dict) and slot_bs in best_by_board:
-                        best_fill = float(best_by_board[slot_bs])
-                    else:
-                        best_fill = float(getattr(agent, "best_fill_ratio", 0.0)) if slot_bs == self.board_size else 0.0
-                    adaptive_min_fill = max(PPO_FAILURE_MIN_FILL, best_fill * 0.85)
-                    passes_min = (
-                        fill_ratio >= adaptive_min_fill
-                        and (slot_bs != 10 or int(env.score) >= self.failure_min_score)
-                    )
+                    passes_min = fill_ratio >= PPO_FAILURE_MIN_FILL
                     had_recent_random = any(self.recent_random_flags[idx])
                     allow_failure_record = (not had_recent_random) or len(fail_buf) < 12
                     if reason != "victory" and passes_min and allow_failure_record:
