@@ -35,6 +35,7 @@ from backend_config import (
     PPO_SIGNAL_LABELS,
     PPO_VICTORY_EXTRA_BONUS,
     TAIL_BLOCKED_START_IDX,
+    hunger_budget_for,
 )
 from dqn_agent import (
     apply_step_risk_shaping,
@@ -43,7 +44,7 @@ from dqn_agent import (
     move_optimizer_state,
 )
 from networks import PPOMapNetwork
-from snake_bfs_numba import NUMBA_AVAILABLE, ppo_map_forward_single_numba
+from snake_bfs_numba import NUMBA_AVAILABLE, compute_batch_ppo_obs_numba, ppo_map_forward_single_numba
 from snake_env import relative_to_absolute
 
 PPO_NUM_ENVS = 16
@@ -764,63 +765,124 @@ class PPOAgent:
     def select_batch_actions(
         self,
         states: np.ndarray,
-        ego_maps: np.ndarray,
+        ego_maps: np.ndarray | None,
         *,
         training: bool = True,
+        maps_nhwc: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        self.online_net.eval()
-        sig_t = torch.from_numpy(states) if (isinstance(states, np.ndarray) and states.dtype == np.float32 and self.device.type == "cpu") else torch.as_tensor(states, dtype=torch.float32, device=self.device)
-        map_t = torch.from_numpy(ego_maps) if (isinstance(ego_maps, np.ndarray) and ego_maps.dtype == np.float32 and self.device.type == "cpu") else torch.as_tensor(ego_maps, dtype=torch.float32, device=self.device)
-        logits, values = self.online_net(sig_t, map_t)
-        masked_logits = self._masked_policy_logits(logits, sig_t)
-        log_probs_all = F.log_softmax(masked_logits, dim=-1)
-        probs = log_probs_all.exp()
-        greedy = torch.argmax(probs, dim=-1)
+        if self.online_net.training:
+            self.online_net.eval()
+        is_cpu = self.device.type == "cpu"
+        sig_np = states if (isinstance(states, np.ndarray) and states.dtype == np.float32) else np.asarray(states, dtype=np.float32)
+        if is_cpu and maps_nhwc is not None and maps_nhwc.dtype == np.float32:
+            sig_t = torch.from_numpy(sig_np)
+            map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2)
+            logits_t, values_t = self.online_net.forward_fast(sig_t, map_t)
+        else:
+            sig_t = torch.from_numpy(sig_np) if is_cpu else torch.as_tensor(sig_np, dtype=torch.float32, device=self.device)
+            if maps_nhwc is not None:
+                map_t = torch.as_tensor(maps_nhwc, dtype=torch.float32, device=self.device).permute(0, 3, 1, 2)
+            else:
+                mp = ego_maps if (isinstance(ego_maps, np.ndarray) and ego_maps.dtype == np.float32) else np.asarray(ego_maps, dtype=np.float32)
+                map_t = torch.from_numpy(mp) if is_cpu else torch.as_tensor(mp, dtype=torch.float32, device=self.device)
+            logits_t, values_t = self.online_net(sig_t, map_t)
 
+        logits_np = logits_t.numpy() if is_cpu else logits_t.detach().cpu().numpy()
+        values_np = values_t.numpy() if is_cpu else values_t.detach().cpu().numpy()
+
+        n_act = len(MODEL_ACTION_LABELS)
+        dangers = sig_np[:, DANGER_START_IDX : DANGER_START_IDX + n_act]
+        valid = dangers < 0.5
+        none_valid = ~valid.any(axis=1, keepdims=True)
+        valid = np.where(none_valid, True, valid)
+
+        eff_bias = self.effective_tail_bias()
+        adjusted = logits_np
+        if eff_bias != 0.0 and sig_np.shape[1] >= TAIL_BLOCKED_START_IDX + n_act:
+            tail_blocked = sig_np[:, TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
+            safe_and_tail_ok = valid & (~tail_blocked)
+            has_tail_ok = safe_and_tail_ok.any(axis=1, keepdims=True)
+            penalize = has_tail_ok & valid & tail_blocked
+            adjusted = np.where(penalize, adjusted - float(eff_bias), adjusted)
+
+        masked = np.where(valid, adjusted, -1e9).astype(np.float32, copy=False)
+        shifted = masked - masked.max(axis=1, keepdims=True)
+        ex = np.exp(shifted)
+        sum_ex = ex.sum(axis=1, keepdims=True)
+        log_probs_all = shifted - np.log(sum_ex)
+        probs = ex / sum_ex
+        greedy = probs.argmax(axis=1).astype(np.int64)
+
+        b_sz = sig_np.shape[0]
         if training:
-            actions = torch.multinomial(probs, 1).squeeze(-1)
+            cdf = probs.cumsum(axis=1)
+            cdf[:, -1] = 1.0
+            r = np.random.random((b_sz, 1)).astype(np.float32)
+            actions = (cdf < r).sum(axis=1).astype(np.int64)
         else:
             actions = greedy
-        log_probs = log_probs_all.gather(1, actions.unsqueeze(-1)).squeeze(-1)
+        log_probs = log_probs_all[np.arange(b_sz), actions].astype(np.float32, copy=False)
 
         return (
-            actions.detach().cpu().numpy().astype(np.int64, copy=False),
-            log_probs.detach().cpu().numpy().astype(np.float32, copy=False),
-            values.detach().cpu().numpy().astype(np.float32, copy=False),
-            probs.detach().cpu().numpy().astype(np.float32, copy=False),
-            greedy.detach().cpu().numpy().astype(np.int64, copy=False),
+            actions,
+            log_probs,
+            values_np.astype(np.float32, copy=False),
+            probs.astype(np.float32, copy=False),
+            greedy,
         )
 
     @torch.inference_mode()
-    def estimate_values(self, states: np.ndarray, ego_maps: np.ndarray) -> np.ndarray:
-        self.online_net.eval()
+    def estimate_values(
+        self,
+        states: np.ndarray,
+        ego_maps: np.ndarray | None,
+        *,
+        maps_nhwc: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if self.online_net.training:
+            self.online_net.eval()
+        is_cpu = self.device.type == "cpu"
+        if is_cpu and maps_nhwc is not None and maps_nhwc.dtype == np.float32:
+            sig_t = torch.from_numpy(states if states.dtype == np.float32 else np.asarray(states, dtype=np.float32))
+            map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2)
+            _, values = self.online_net.forward_fast(sig_t, map_t)
+            return values.numpy().astype(np.float32, copy=False)
         sig_t = torch.as_tensor(states, dtype=torch.float32, device=self.device)
-        map_t = torch.as_tensor(ego_maps, dtype=torch.float32, device=self.device)
+        if maps_nhwc is not None:
+            map_t = torch.as_tensor(maps_nhwc, dtype=torch.float32, device=self.device).permute(0, 3, 1, 2)
+        else:
+            map_t = torch.as_tensor(ego_maps, dtype=torch.float32, device=self.device)
         _, values = self.online_net(sig_t, map_t)
         return values.detach().cpu().numpy().astype(np.float32)
 
     def store_rollout_step(
         self,
         states: np.ndarray,
-        ego_maps: np.ndarray,
+        ego_maps: np.ndarray | None,
         actions: np.ndarray,
         log_probs: np.ndarray,
         rewards: np.ndarray,
         dones: np.ndarray,
         values: np.ndarray,
+        *,
+        maps_nhwc: np.ndarray | None = None,
     ) -> None:
-        st_arr = np.asarray(states, dtype=np.float32)
-        mp_arr = np.asarray(ego_maps, dtype=np.float32)
+        st_arr = states if (isinstance(states, np.ndarray) and states.dtype == np.float32) else np.asarray(states, dtype=np.float32)
+        if maps_nhwc is not None:
+            mp_nhwc = maps_nhwc if (maps_nhwc.dtype == np.float32) else np.asarray(maps_nhwc, dtype=np.float32)
+        else:
+            mp_nchw = np.asarray(ego_maps, dtype=np.float32)
+            mp_nhwc = np.ascontiguousarray(mp_nchw.transpose(0, 2, 3, 1))
         num_envs = int(st_arr.shape[0])
-        self._ensure_rollout_capacity(self._rb_ptr + 1, num_envs, int(st_arr.shape[1]), tuple(mp_arr.shape[1:]))
+        self._ensure_rollout_capacity(self._rb_ptr + 1, num_envs, int(st_arr.shape[1]), tuple(mp_nhwc.shape[1:]))
         idx = self._rb_ptr
         self._rb_signals[idx].copy_(torch.from_numpy(st_arr))  # type: ignore[index]
-        self._rb_maps[idx].copy_(torch.from_numpy(mp_arr))  # type: ignore[index]
-        self._rb_actions[idx].copy_(torch.from_numpy(np.asarray(actions, dtype=np.int64)))  # type: ignore[index]
-        self._rb_logprobs[idx].copy_(torch.from_numpy(np.asarray(log_probs, dtype=np.float32)))  # type: ignore[index]
-        self._rb_rewards[idx].copy_(torch.from_numpy(np.asarray(rewards, dtype=np.float32))).mul_(PPO_REWARD_SCALE)  # type: ignore[index]
-        self._rb_dones[idx].copy_(torch.from_numpy(np.asarray(dones, dtype=np.float32)))  # type: ignore[index]
-        self._rb_values[idx].copy_(torch.from_numpy(np.asarray(values, dtype=np.float32)))  # type: ignore[index]
+        self._rb_maps[idx].copy_(torch.from_numpy(mp_nhwc))  # type: ignore[index]
+        self._rb_actions[idx].copy_(torch.from_numpy(actions if (isinstance(actions, np.ndarray) and actions.dtype == np.int64) else np.asarray(actions, dtype=np.int64)))  # type: ignore[index]
+        self._rb_logprobs[idx].copy_(torch.from_numpy(log_probs if (isinstance(log_probs, np.ndarray) and log_probs.dtype == np.float32) else np.asarray(log_probs, dtype=np.float32)))  # type: ignore[index]
+        self._rb_rewards[idx].copy_(torch.from_numpy(rewards if (isinstance(rewards, np.ndarray) and rewards.dtype == np.float32) else np.asarray(rewards, dtype=np.float32))).mul_(PPO_REWARD_SCALE)  # type: ignore[index]
+        self._rb_dones[idx].copy_(torch.from_numpy(dones if (isinstance(dones, np.ndarray) and dones.dtype == np.float32) else np.asarray(dones, dtype=np.float32)))  # type: ignore[index]
+        self._rb_values[idx].copy_(torch.from_numpy(values if (isinstance(values, np.ndarray) and values.dtype == np.float32) else np.asarray(values, dtype=np.float32)))  # type: ignore[index]
         self._rb_ptr = idx + 1
 
     def ready_to_optimize(self) -> bool:
@@ -884,20 +946,27 @@ class PPOAgent:
 
         for _ in range(self.epochs):
             perm = torch.randperm(total_samples, device=self.device)
+            ep_signals = b_signals.index_select(0, perm)
+            ep_maps = b_maps.index_select(0, perm).permute(0, 3, 1, 2)
+            ep_actions = b_actions.index_select(0, perm)
+            ep_logprobs = b_logprobs.index_select(0, perm)
+            ep_advantages = b_advantages.index_select(0, perm)
+            ep_values = b_values.index_select(0, perm)
+            ep_returns = b_returns.index_select(0, perm)
             epoch_kl_sum = 0.0
             epoch_batches = 0
             for start in range(0, total_samples, minibatch):
-                idx = perm[start : start + minibatch]
-                sig_mb = b_signals[idx]
-                map_mb = b_maps[idx]
-                logits, new_values = self.online_net(sig_mb, map_mb)
+                end = start + minibatch
+                sig_mb = ep_signals[start:end]
+                map_mb = ep_maps[start:end]
+                logits, new_values = self.online_net.forward_fast(sig_mb, map_mb)
                 masked_logits = self._masked_policy_logits(logits, sig_mb)
                 log_probs_all = F.log_softmax(masked_logits, dim=-1)
                 probs = log_probs_all.exp()
-                new_logprob = log_probs_all.gather(1, b_actions[idx].unsqueeze(-1)).squeeze(-1)
+                new_logprob = log_probs_all.gather(1, ep_actions[start:end].unsqueeze(-1)).squeeze(-1)
                 entropy = -torch.where(probs > 0.0, probs * log_probs_all, torch.zeros_like(probs)).sum(dim=-1).mean()
 
-                log_ratio = new_logprob - b_logprobs[idx]
+                log_ratio = new_logprob - ep_logprobs[start:end]
                 ratio = log_ratio.exp()
                 with torch.no_grad():
                     approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
@@ -906,13 +975,13 @@ class PPOAgent:
                     early_stopped = True
                     break
 
-                adv_mb = b_advantages[idx]
+                adv_mb = ep_advantages[start:end]
                 pg_loss1 = -adv_mb * ratio
                 pg_loss2 = -adv_mb * torch.clamp(ratio, 1.0 - cur_clip, 1.0 + cur_clip)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                old_val_mb = b_values[idx]
-                ret_mb = b_returns[idx]
+                old_val_mb = ep_values[start:end]
+                ret_mb = ep_returns[start:end]
                 if eff_vf_clip > 0.0 and not critic_only:
                     v_clipped = old_val_mb + torch.clamp(
                         new_values - old_val_mb,
@@ -1290,6 +1359,27 @@ class ParallelPPORunner:
 
         self._batch_states: np.ndarray | None = None
         self._batch_maps: np.ndarray | None = None
+        self._batch_maps_nhwc: np.ndarray | None = None
+        self._pb_max_cells: int = 0
+        self._pb_win: int = 0
+        self._pb_board_sizes: np.ndarray | None = None
+        self._pb_snakes_xy: np.ndarray | None = None
+        self._pb_snake_lens: np.ndarray | None = None
+        self._pb_dirs: np.ndarray | None = None
+        self._pb_foods_xy: np.ndarray | None = None
+        self._pb_steps_nf: np.ndarray | None = None
+        self._pb_h_lims: np.ndarray | None = None
+        self._pb_tt_xy: np.ndarray | None = None
+        self._pb_tt_lens: np.ndarray | None = None
+        self._pb_blk: np.ndarray | None = None
+        self._pb_vis: np.ndarray | None = None
+        self._pb_q: np.ndarray | None = None
+        self._pb_par: np.ndarray | None = None
+        self._pb_ttl: np.ndarray | None = None
+        self._pb_reach: np.ndarray | None = None
+        self._pb_tmp_sig: np.ndarray | None = None
+        self._pb_tmp_area: np.ndarray | None = None
+        self._pb_tmp_ego: np.ndarray | None = None
         self._step_rewards = np.zeros(self.num_envs, dtype=np.float32)
         self._step_dones = np.zeros(self.num_envs, dtype=np.float32)
         self._configure_slots(self.board_size, board_sizes=board_sizes)
@@ -1341,6 +1431,7 @@ class ParallelPPORunner:
         self.failure_replays_completed = 0
         self.display_index = 0
         self.last_completed_env_payload = None
+        self._pb_board_sizes = None
 
     def multiboard_summary(self) -> str:
         if not self.is_multiboard:
@@ -1494,6 +1585,109 @@ class ParallelPPORunner:
             return env.get_ppo_signals()
         return env.get_extra_signals()
 
+    def _ensure_parallel_bfs_buffers(self, map_sz: int, map_ch: int) -> None:
+        max_cells = max((int(bs) * int(bs) for bs in self.slot_boards), default=100)
+        b = self.num_envs
+        if (
+            self._pb_board_sizes is not None
+            and self._pb_max_cells == max_cells
+            and self._pb_win == map_sz
+            and self._batch_maps_nhwc is not None
+            and self._batch_maps_nhwc.shape == (b, map_sz, map_sz, map_ch)
+        ):
+            return
+        self._pb_max_cells = max_cells
+        self._pb_win = map_sz
+        self._pb_board_sizes = np.array(self.slot_boards, dtype=np.int32)
+        self._pb_snakes_xy = np.zeros((b, max_cells, 2), dtype=np.int32)
+        self._pb_snake_lens = np.zeros(b, dtype=np.int32)
+        self._pb_dirs = np.zeros(b, dtype=np.int32)
+        self._pb_foods_xy = np.zeros((b, 2), dtype=np.int32)
+        self._pb_steps_nf = np.zeros(b, dtype=np.int32)
+        self._pb_h_lims = np.zeros(b, dtype=np.float64)
+        self._pb_tt_xy = np.zeros((b, 4, 2), dtype=np.int32)
+        self._pb_tt_lens = np.zeros(b, dtype=np.int32)
+        self._pb_blk = np.zeros(max_cells, dtype=np.int32)
+        self._pb_vis = np.zeros(max_cells, dtype=np.int32)
+        self._pb_q = np.zeros(max_cells, dtype=np.int32)
+        self._pb_par = np.zeros(max_cells, dtype=np.int32)
+        self._pb_ttl = np.zeros(max_cells, dtype=np.float32)
+        self._pb_reach = np.zeros(max_cells, dtype=np.float32)
+        self._pb_tmp_sig = np.zeros(34, dtype=np.float32)
+        self._pb_tmp_area = np.zeros(3, dtype=np.float32)
+        self._pb_tmp_ego = np.zeros((map_ch, map_sz, map_sz), dtype=np.float32)
+        self._batch_maps_nhwc = np.empty((b, map_sz, map_sz, map_ch), dtype=np.float32)
+
+    def _fill_batch_obs_nhwc(self, agent: PPOAgent) -> tuple[np.ndarray, np.ndarray]:
+        sig_dim = int(agent.global_signal_count)
+        map_sz = int(agent.map_size)
+        map_ch = int(agent.map_channels)
+        if self._batch_states is None or self._batch_states.shape != (self.num_envs, sig_dim):
+            self._batch_states = np.empty((self.num_envs, sig_dim), dtype=np.float32)
+
+        if (
+            NUMBA_AVAILABLE
+            and sig_dim == len(PPO_SIGNAL_LABELS)
+            and map_ch == PPO_MAP_CHANNELS
+            and self.num_envs >= 2
+        ):
+            self._ensure_parallel_bfs_buffers(map_sz, map_ch)
+            assert self._pb_board_sizes is not None
+            assert self._pb_snakes_xy is not None
+            assert self._pb_snake_lens is not None
+            assert self._pb_dirs is not None
+            assert self._pb_foods_xy is not None
+            assert self._pb_steps_nf is not None
+            assert self._pb_h_lims is not None
+            assert self._pb_tt_xy is not None
+            assert self._pb_tt_lens is not None
+            assert self._batch_maps_nhwc is not None
+            for b_i, env in enumerate(self.envs):
+                bs = int(env.board_size)
+                self._pb_board_sizes[b_i] = bs
+                sl = len(env.snake)
+                self._pb_snake_lens[b_i] = sl
+                self._pb_snakes_xy[b_i, :sl] = env.snake
+                self._pb_dirs[b_i] = int(env.direction)
+                self._pb_foods_xy[b_i, 0] = int(env.food[0])
+                self._pb_foods_xy[b_i, 1] = int(env.food[1])
+                self._pb_steps_nf[b_i] = int(env.steps_without_food)
+                self._pb_h_lims[b_i] = max(1.0, float(hunger_budget_for(env.score, bs)))
+                tl = len(env.tail_track)
+                self._pb_tt_lens[b_i] = tl
+                if tl:
+                    self._pb_tt_xy[b_i, :tl] = env.tail_track
+            compute_batch_ppo_obs_numba(
+                self._pb_board_sizes,
+                self._pb_snakes_xy,
+                self._pb_snake_lens,
+                self._pb_dirs,
+                self._pb_foods_xy,
+                self._pb_steps_nf,
+                self._pb_h_lims,
+                self._pb_tt_xy,
+                self._pb_tt_lens,
+                map_sz,
+                self._pb_blk,
+                self._pb_vis,
+                self._pb_q,
+                self._pb_par,
+                self._pb_ttl,
+                self._pb_reach,
+                self._pb_tmp_sig,
+                self._pb_tmp_area,
+                self._pb_tmp_ego,
+                self._batch_states,
+                self._batch_maps_nhwc,
+            )
+            return self._batch_states, self._batch_maps_nhwc
+
+        states, ego_maps = self._fill_batch_obs(agent)
+        if self._batch_maps_nhwc is None or self._batch_maps_nhwc.shape != (self.num_envs, map_sz, map_sz, map_ch):
+            self._batch_maps_nhwc = np.empty((self.num_envs, map_sz, map_sz, map_ch), dtype=np.float32)
+        np.copyto(self._batch_maps_nhwc, ego_maps.transpose(0, 2, 3, 1))
+        return states, self._batch_maps_nhwc
+
     def _fill_batch_obs(self, agent: PPOAgent) -> tuple[np.ndarray, np.ndarray]:
         sig_dim = int(agent.global_signal_count)
         map_sz = int(agent.map_size)
@@ -1510,11 +1704,12 @@ class ParallelPPORunner:
         return states, ego_maps
 
     def step_alive(self, agent: PPOAgent) -> list[dict[str, Any]]:
-        states, ego_maps = self._fill_batch_obs(agent)
+        states, maps_nhwc = self._fill_batch_obs_nhwc(agent)
         actions, log_probs, values, probs_np, greedy_actions = agent.select_batch_actions(
             states,
-            ego_maps,
+            None,
             training=True,
+            maps_nhwc=maps_nhwc,
         )
         self.last_probs = probs_np
         self.last_greedy_actions = greedy_actions
@@ -1528,7 +1723,8 @@ class ParallelPPORunner:
         for idx, env in enumerate(self.envs):
             is_replay = self.is_replay_env[idx]
             if not is_replay and (env.step_count % self.failure_snapshot_interval == 0):
-                self._state_snapshots[idx].append((int(env.step_count), env.export_state()))
+                snap_fn = getattr(env, "export_fast_snapshot", env.export_state)
+                self._state_snapshots[idx].append((int(env.step_count), snap_fn()))
 
             act = int(actions[idx])
             was_random = act != int(greedy_actions[idx])
@@ -1653,16 +1849,17 @@ class ParallelPPORunner:
 
         agent.store_rollout_step(
             states,
-            ego_maps,
+            None,
             actions,
             log_probs,
             step_rewards,
             step_dones,
             values,
+            maps_nhwc=maps_nhwc,
         )
         if agent.ready_to_optimize():
-            next_states, next_maps = self._fill_batch_obs(agent)
-            next_values = agent.estimate_values(next_states, next_maps)
+            next_states, next_maps_nhwc = self._fill_batch_obs_nhwc(agent)
+            next_values = agent.estimate_values(next_states, None, maps_nhwc=next_maps_nhwc)
             agent.optimize(next_values)
 
         return completed

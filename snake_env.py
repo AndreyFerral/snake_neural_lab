@@ -402,7 +402,7 @@ class SnakeEnv:
 
                 # Штрафы за петли
                 loop_penalty = 0.0
-                revisit_count = sum(1 for p in self.recent_heads if p == next_head)
+                revisit_count = self.recent_heads.count(next_head)
                 if revisit_count >= 1:
                     loop_penalty += 0.03 * revisit_count
 
@@ -778,6 +778,28 @@ class SnakeEnv:
     def get_observation_grid(self, target_size: int = STARTUP_BOARD_SIZE) -> np.ndarray:
         # Возвращаем вектор сигналов (общая база признаков для DQN).
         return self.get_extra_signals(target_size)
+
+    def export_fast_snapshot(self) -> dict[str, object]:
+        """Лёгкий снимок состояния в памяти для Failure-Replay без лишней конвертации кортежей в списки."""
+        return {
+            "board_size": self.board_size,
+            "direction": self.direction,
+            "score": self.score,
+            "step_count": self.step_count,
+            "steps_without_food": self.steps_without_food,
+            "last_steps_without_food": getattr(self, "last_steps_without_food", 0),
+            "max_steps_without_food": self.max_steps_without_food,
+            "done": self.done,
+            "last_reward": self.last_reward,
+            "last_reason": self.last_reason,
+            "last_penalty_reasons": list(self.last_penalty_reasons),
+            "eaten_food_trail": list(self.eaten_food_trail),
+            "tail_track": list(self.tail_track),
+            "snake": list(self.snake),
+            "food": self.food,
+            "recent_heads": list(self.recent_heads),
+            "recent_turns": list(self.recent_turns),
+        }
 
     def export_state(self) -> dict[str, object]:
         return {

@@ -255,7 +255,8 @@ class PPOMapNetwork(nn.Module):
             raise ValueError(f"Expected signals shape (*, {self.input_size}), got {tuple(signals.shape)}")
         target_dtype = self.hidden1_layer.weight.dtype
         target_device = self.hidden1_layer.weight.device
-        signals = signals.to(device=target_device, dtype=target_dtype)
+        if signals.device != target_device or signals.dtype != target_dtype:
+            signals = signals.to(device=target_device, dtype=target_dtype)
 
         if ego_map is None:
             ego_map = torch.zeros(
@@ -266,8 +267,25 @@ class PPOMapNetwork(nn.Module):
         else:
             if ego_map.dim() == 3:
                 ego_map = ego_map.unsqueeze(0)
-            ego_map = ego_map.to(device=target_device, dtype=target_dtype, memory_format=torch.channels_last)
+            if (
+                ego_map.device != target_device
+                or ego_map.dtype != target_dtype
+                or not ego_map.is_contiguous(memory_format=torch.channels_last)
+            ):
+                ego_map = ego_map.to(device=target_device, dtype=target_dtype, memory_format=torch.channels_last)
         return signals, ego_map
+
+    def forward_fast(
+        self,
+        sig_t: torch.Tensor,
+        map_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Быстрый forward для заранее подготовленных (float32, channels_last) тензоров PPO."""
+        map_feat = torch.tanh(self.map_proj(self.map_conv(map_t)))
+        fused = torch.cat((sig_t, map_feat), dim=1)
+        actor_h2 = torch.tanh(self.hidden2_layer(torch.tanh(self.hidden1_layer(fused))))
+        critic_h2 = torch.tanh(self.critic_hidden2_layer(torch.tanh(self.critic_hidden1_layer(fused))))
+        return self.output(actor_h2), self.value_head(critic_h2).squeeze(-1)
 
     def forward_features(
         self,

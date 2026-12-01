@@ -990,3 +990,80 @@ def ppo_map_forward_single_numba(
         value[i] = acc
 
     return map_feat, actor_h1, actor_h2, critic_h1, critic_h2, logits, value
+
+
+@njit(cache=True, nogil=True)
+def compute_batch_ppo_obs_numba(
+    board_sizes: np.ndarray,
+    snakes_xy: np.ndarray,
+    snake_lens: np.ndarray,
+    dirs: np.ndarray,
+    foods_xy: np.ndarray,
+    steps_no_food: np.ndarray,
+    hunger_lims: np.ndarray,
+    tt_xy: np.ndarray,
+    tt_lens: np.ndarray,
+    win: int,
+    blk_buf: np.ndarray,
+    vis_buf: np.ndarray,
+    q_buf: np.ndarray,
+    par_buf: np.ndarray,
+    ttl_buf: np.ndarray,
+    reach_buf: np.ndarray,
+    tmp_sig: np.ndarray,
+    tmp_area: np.ndarray,
+    tmp_ego: np.ndarray,
+    out_ppo_sig: np.ndarray,
+    out_ego_nhwc: np.ndarray,
+) -> None:
+    """Пакетный расчёт 40 PPO-сигналов и NHWC эго-карт (B, win, win, 4) без конфликта OpenMP с PyTorch."""
+    batch_size = board_sizes.shape[0]
+    for b in range(batch_size):
+        n = int(board_sizes[b])
+        sl = int(snake_lens[b])
+        tl = int(tt_lens[b])
+        s_view = snakes_xy[b, :sl, :]
+        t_view = tt_xy[b, :tl, :]
+        compute_signals_and_ego_numba(
+            n,
+            s_view,
+            int(dirs[b]),
+            int(foods_xy[b, 0]),
+            int(foods_xy[b, 1]),
+            int(steps_no_food[b]),
+            float(hunger_lims[b]),
+            t_view,
+            win,
+            True,
+            blk_buf,
+            vis_buf,
+            q_buf,
+            par_buf,
+            ttl_buf,
+            reach_buf,
+            tmp_sig,
+            tmp_area,
+            tmp_ego,
+        )
+        for i in range(34):
+            out_ppo_sig[b, i] = tmp_sig[i]
+        out_ppo_sig[b, 34] = tmp_area[0]
+        out_ppo_sig[b, 35] = tmp_area[1]
+        out_ppo_sig[b, 36] = tmp_area[2]
+        bc = n * n
+        out_ppo_sig[b, 37] = float(sl) / float(bc if bc > 1 else 1)
+        md = float(2 * (n - 1)) if n > 1 else 1.0
+        hx = int(s_view[0, 0])
+        hy = int(s_view[0, 1])
+        tx = int(s_view[sl - 1, 0])
+        ty = int(s_view[sl - 1, 1])
+        fx = int(foods_xy[b, 0])
+        fy = int(foods_xy[b, 1])
+        out_ppo_sig[b, 38] = float(abs(fx - hx) + abs(fy - hy)) / md
+        out_ppo_sig[b, 39] = float(abs(tx - hx) + abs(ty - hy)) / md
+        for r in range(win):
+            for c in range(win):
+                out_ego_nhwc[b, r, c, 0] = tmp_ego[0, r, c]
+                out_ego_nhwc[b, r, c, 1] = tmp_ego[1, r, c]
+                out_ego_nhwc[b, r, c, 2] = tmp_ego[2, r, c]
+                out_ego_nhwc[b, r, c, 3] = tmp_ego[3, r, c]
