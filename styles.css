@@ -276,6 +276,11 @@ button.danger { background: rgba(255, 107, 107, 0.13); border-color: rgba(255, 1
   transform: translateX(14px);
   background-color: #05261d;
 }
+.is-busy {
+  opacity: 0.72 !important;
+  cursor: wait !important;
+  transition: opacity 0.12s ease;
+}
 
 @media (max-width: 1120px) {
   .dashboard { grid-template-columns: 1fr; }

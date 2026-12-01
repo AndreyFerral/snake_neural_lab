@@ -2804,7 +2804,6 @@ class SnakeWebBackend:
             elif command == "set_speed":
                 if isinstance(value, int):
                     self.speed = max(1, min(64, value))
-                    self._save_active_context()
             elif command == "set_device":
                 if not isinstance(value, str):
                     return {"ok": False, "error": "Invalid device value"}

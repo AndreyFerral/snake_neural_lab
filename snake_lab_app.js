@@ -61,6 +61,13 @@ class SnakeLabApp {
     this.stateDetailsFresh = false;
     this.stableHeroProfile = null;
     this.showNetwork = true;
+    this.networkPanelVisible = true;
+    this.networkPanelObserver = null;
+    this._hungerEls = null;
+    this._decisionMetaMode = "";
+    this._decisionMetaStrong = null;
+    this._decisionPillKey = "";
+    this._decisionPillEls = null;
     this.isFetching = false;
     this.isFetchingFrame = false;
     this.speedDebounce = null;
@@ -120,6 +127,7 @@ class SnakeLabApp {
 
     this.canvasDimensions = new WeakMap();
     this.initResizeObserver();
+    this.initNetworkPanelObserver();
 
     this.setHidden(this.networkPanel, false);
     this.setDecisionText("Подключение к Python backend...");
@@ -164,6 +172,28 @@ class SnakeLabApp {
         });
       }
     });
+  }
+
+  initNetworkPanelObserver() {
+    if (typeof window.IntersectionObserver !== "function" || !this.networkPanel) return;
+    this.networkPanelObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const wasVisible = this.networkPanelVisible;
+        const nextVisible = Boolean(entry.isIntersecting);
+        this.networkPanelVisible = nextVisible;
+        if (!wasVisible && nextVisible && !document.hidden) {
+          this.lastNetworkRenderAt = -Infinity;
+          this.lastChartRenderAt = -Infinity;
+          this.lastSnapshotRenderAt = -Infinity;
+          this.refreshState({ forceNetwork: this.shouldUseNetworkVisuals(), forceDetails: true });
+          this.scheduleRender();
+        }
+      },
+      { rootMargin: "120px 0px", threshold: 0.01 }
+    );
+    this.networkPanelObserver.observe(this.networkPanel);
   }
 
   setText(element, value) {
@@ -279,6 +309,7 @@ class SnakeLabApp {
     this.stateDetailsFresh = false;
     this.ingestGameFrame(this.state);
     this.updateGameHeaderMeta();
+    this.scheduleRender();
   }
 
   updateGameHeaderMeta() {
@@ -417,7 +448,7 @@ class SnakeLabApp {
   }
 
   shouldUseNetworkVisuals() {
-    return Boolean(this.showNetwork && !document.hidden);
+    return Boolean(this.showNetwork && this.networkPanelVisible && !document.hidden);
   }
 
   resizeCanvas(canvas, ctx) {
@@ -447,7 +478,11 @@ class SnakeLabApp {
     window.addEventListener("keydown", (event) => this.handleKeydown(event));
     window.addEventListener("beforeunload", () => this.disconnectFrameStream());
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        this.disconnectFrameStream();
+        this.stopFramePolling();
+        return;
+      }
       this.forceNextVisualRefresh();
       if (!this.sseConnected) this.connectFrameStream();
       this.refreshState({ forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() });
@@ -457,29 +492,29 @@ class SnakeLabApp {
       const selectedAgent = this.agentModeSelect.value;
       this.agentModeFocused = false;
       this.agentModeSelect.blur();
-      if (selectedAgent === "smart") { this.smartContextActive = true; this.sendCommand("set_mode", "smart"); }
-      else { this.smartContextActive = false; this.sendCommand("set_agent_kind", selectedAgent); }
+      if (selectedAgent === "smart") { this.smartContextActive = true; this.sendCommand("set_mode", "smart", this.agentModeSelect); }
+      else { this.smartContextActive = false; this.sendCommand("set_agent_kind", selectedAgent, this.agentModeSelect); }
     });
     this.agentModeSelect?.addEventListener("focus", () => { this.agentModeFocused = true; });
     this.agentModeSelect?.addEventListener("blur", () => { this.agentModeFocused = false; });
     this.agentModeSelect?.addEventListener("pointerdown", () => { this.agentModeFocused = true; });
-    this.smartModelSelect?.addEventListener("change", () => { const selectedModel = this.smartModelSelect.value; if (selectedModel) this.sendCommand("set_smart_model", selectedModel); });
+    this.smartModelSelect?.addEventListener("change", () => { const selectedModel = this.smartModelSelect.value; if (selectedModel) this.sendCommand("set_smart_model", selectedModel, this.smartModelSelect); });
     this.smartModelSelect?.addEventListener("focus", () => { this.smartModelFocused = true; });
     this.smartModelSelect?.addEventListener("blur", () => { this.smartModelFocused = false; });
     this.smartModelSelect?.addEventListener("pointerdown", () => { this.smartModelFocused = true; });
-    this.boardSizeSelect?.addEventListener("change", () => { this.sendCommand("set_board_size", Number(this.boardSizeSelect.value)); });
+    this.boardSizeSelect?.addEventListener("change", () => { this.sendCommand("set_board_size", Number(this.boardSizeSelect.value), this.boardSizeSelect); });
     this.speedRange?.addEventListener("input", () => { const speed = Number(this.speedRange.value); window.clearTimeout(this.speedDebounce); this.speedDebounce = window.setTimeout(() => this.sendCommand("set_speed", speed), 40); });
-    this.runToggle?.addEventListener("click", () => this.sendCommand("toggle_running"));
-    this.aiModeButton?.addEventListener("click", () => { this.sendCommand("set_mode", this.smartContextActive ? "smart" : "ai"); });
+    this.runToggle?.addEventListener("click", () => this.sendCommand("toggle_running", undefined, this.runToggle));
+    this.aiModeButton?.addEventListener("click", () => { this.sendCommand("set_mode", this.smartContextActive ? "smart" : "ai", this.aiModeButton); });
     
     this.trainToggle?.addEventListener("click", () => { 
       if (this.trainToggle.disabled) return; 
-      this.sendCommand("toggle_training", !this.state?.training); 
+      this.sendCommand("toggle_training", !this.state?.training, this.trainToggle); 
     });
 
     this.evalGreedyButton?.addEventListener("click", () => {
       if (this.evalGreedyButton.disabled) return;
-      this.sendCommand("eval_greedy");
+      this.sendCommand("eval_greedy", undefined, this.evalGreedyButton);
     });
 
     this.resetAgentButton?.addEventListener("click", () => {
@@ -501,12 +536,12 @@ class SnakeLabApp {
       this.resetConfirmArmed = false;
       this.setText(this.resetAgentButton, "↺ Сброс");
       this.toggleClass(this.resetAgentButton, "is-confirm", false);
-      this.sendCommand("reset_agent");
+      this.sendCommand("reset_agent", undefined, this.resetAgentButton);
     });
     this.restartBackendButton?.addEventListener("click", () => this.restartBackend());
     this.shutdownBackendButton?.addEventListener("click", () => this.shutdownBackend());
     this.ppoMultiboardCheckbox?.addEventListener("change", () => {
-      this.sendCommand("set_ppo_multiboard", this.ppoMultiboardCheckbox.checked);
+      this.sendCommand("set_ppo_multiboard", this.ppoMultiboardCheckbox.checked, this.ppoMultiboardControl);
     });
     this.deathStepTimeline?.addEventListener("click", (event) => {
       const button = event.target instanceof Element ? event.target.closest("button[data-death-step]") : null;
@@ -577,7 +612,8 @@ class SnakeLabApp {
     this.renderNetworkGraph();
   }
 
-  async sendCommand(type, value = undefined) {
+  async sendCommand(type, value = undefined, triggerEl = null) {
+    if (triggerEl) triggerEl.classList.add("is-busy");
     try {
       const payload = { type };
       if (value !== undefined) payload.value = value;
@@ -608,6 +644,8 @@ class SnakeLabApp {
     } catch (error) {
       console.error("Snake command error:", error);
       this.setDecisionText(`Ошибка команды: ${String(error.message || error)}`);
+    } finally {
+      if (triggerEl) triggerEl.classList.remove("is-busy");
     }
   }
 
@@ -675,6 +713,7 @@ class SnakeLabApp {
     if (this.pollHandle) { window.clearInterval(this.pollHandle); this.pollHandle = null; }
     this.stopFramePolling();
     this.disconnectFrameStream();
+    this.networkPanelObserver?.disconnect();
     if (this.gameLoopHandle) { window.cancelAnimationFrame(this.gameLoopHandle); this.gameLoopHandle = null; }
     if (this.renderFrameHandle) { window.cancelAnimationFrame(this.renderFrameHandle); this.renderFrameHandle = null; }
     if (this.liveFrameRenderHandle) { window.cancelAnimationFrame(this.liveFrameRenderHandle); this.liveFrameRenderHandle = null; }
@@ -686,6 +725,7 @@ class SnakeLabApp {
 
   async refreshState(options = {}) {
     if (this.isFetching) return;
+    if (document.hidden && !options.forceDetails && !options.forceNetwork) return;
     this.isFetching = true;
     try {
       const previousState = this.state;
@@ -779,7 +819,7 @@ class SnakeLabApp {
     const now = performance.now();
     const isRunning = this.state.running;
 
-    const shouldRenderPanels = now - this.lastPanelRenderAt >= (isRunning ? 300 : UI_PANEL_RENDER_MS);
+    const shouldRenderPanels = now - this.lastPanelRenderAt >= (isRunning ? 160 : UI_PANEL_RENDER_MS);
     if (shouldRenderPanels || this.pendingControlSync) { 
       this.syncControlsFromState(); 
       this.updateHeroBadges(); 
@@ -788,32 +828,34 @@ class SnakeLabApp {
       this.pendingControlSync = false; 
     }
     
-    const snapshot = this.state?.last_death_snapshot;
-    const snapshotKey = snapshot ? `${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
-    if (snapshotKey !== this.lastRenderedSnapshotKey || now - this.lastSnapshotRenderAt >= SNAPSHOT_RENDER_MS) { 
-      this.renderLastDeathSnapshot(); 
-      this.lastRenderedSnapshotKey = snapshotKey; 
-      this.lastSnapshotRenderAt = now; 
-    }
-    
-    if (this.showNetwork) {
-      const shouldRenderNetworkVisuals = this.shouldUseNetworkVisuals();
-      
-      // Троттлинг отрисовки сети при запущенной симуляции
-      const networkInterval = isRunning ? (this.state?.training ? 900 : 400) : NETWORK_RENDER_MS;
-      const shouldRenderNetwork = now - this.lastNetworkRenderAt >= networkInterval;
-      
-      // Троттлинг графиков при запущенной симуляции
-      const chartInterval = isRunning ? 1500 : CHART_RENDER_MS;
-      const shouldRenderChart = now - this.lastChartRenderAt >= chartInterval;
-
-      if (shouldRenderNetworkVisuals && shouldRenderNetwork) {
-        this.lastNetworkRenderAt = now;
-        this.queueHeavyRender("networkGraph", () => { if (this.shouldUseNetworkVisuals()) this.renderNetworkGraph(); });
+    if (this.networkPanelVisible) {
+      const snapshot = this.state?.last_death_snapshot;
+      const snapshotKey = snapshot ? `${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
+      if (snapshotKey !== this.lastRenderedSnapshotKey || now - this.lastSnapshotRenderAt >= SNAPSHOT_RENDER_MS) { 
+        this.renderLastDeathSnapshot(); 
+        this.lastRenderedSnapshotKey = snapshotKey; 
+        this.lastSnapshotRenderAt = now; 
       }
-      if (shouldRenderChart) {
-        this.lastChartRenderAt = now;
-        this.queueHeavyRender("chart", () => { if (this.showNetwork) this.renderChart(); });
+      
+      if (this.showNetwork) {
+        const shouldRenderNetworkVisuals = this.shouldUseNetworkVisuals();
+        
+        // Троттлинг отрисовки сети при запущенной симуляции
+        const networkInterval = isRunning ? (this.state?.training ? 900 : 400) : NETWORK_RENDER_MS;
+        const shouldRenderNetwork = now - this.lastNetworkRenderAt >= networkInterval;
+        
+        // Троттлинг графиков при запущенной симуляции
+        const chartInterval = isRunning ? 1500 : CHART_RENDER_MS;
+        const shouldRenderChart = now - this.lastChartRenderAt >= chartInterval;
+
+        if (shouldRenderNetworkVisuals && shouldRenderNetwork) {
+          this.lastNetworkRenderAt = now;
+          this.queueHeavyRender("networkGraph", () => { if (this.shouldUseNetworkVisuals()) this.renderNetworkGraph(); });
+        }
+        if (shouldRenderChart) {
+          this.lastChartRenderAt = now;
+          this.queueHeavyRender("chart", () => { if (this.showNetwork && this.networkPanelVisible) this.renderChart(); });
+        }
       }
     }
   }
@@ -829,9 +871,8 @@ class SnakeLabApp {
   }
 
   updateVisualizationVisibility() {
-    const showVisuals = this.shouldUseNetworkVisuals();
     this.setHidden(this.networkPanel, false);
-    this.setHidden(this.networkGraphCard, !showVisuals);
+    this.setHidden(this.networkGraphCard, !this.showNetwork);
   }
 
   syncControlsFromState() {
@@ -974,7 +1015,18 @@ class SnakeLabApp {
 
   renderDecisionSummary() {
     if (!this.decisionText) return;
+    const clearDecisionPills = () => {
+      this._decisionPillKey = "";
+      this._decisionPillEls = null;
+    };
+    const clearDecisionMeta = () => {
+      this._decisionMetaMode = "";
+      this._decisionMetaStrong = null;
+    };
+
     if (this.state?.restart_pending || Date.now() < this.restartPendingUntil) {
+      clearDecisionMeta();
+      clearDecisionPills();
       this.setHtml(this.decisionMeta, "");
       this.setText(this.decisionText, "Backend перезапускается. Состояние сохранено.");
       return;
@@ -982,17 +1034,32 @@ class SnakeLabApp {
     const mode = this.state?.mode;
     const agentKind = this.state?.agent_kind;
     if (mode === "smart") {
+      clearDecisionMeta();
       const smartLoaded = Boolean(this.state?.smart_model?.loaded);
       this.setHtml(this.decisionMeta, smartLoaded ? "<strong>Zmey-smart</strong>" : "не загружена");
       if (!smartLoaded) {
+        clearDecisionPills();
         const err = this.state?.smart_model?.error || "файл .h5 не загружен";
         this.setText(this.decisionText, `Zmey-smart недоступен: ${err}`);
         return;
       }
     } else if (agentKind === "ppo") {
       const valueEst = Number(this.state?.stats?.value_estimate ?? 0);
-      this.setHtml(this.decisionMeta, `V(s) <strong>${valueEst >= 0 ? "+" : ""}${valueEst.toFixed(2)}</strong>`);
+      const valText = `${valueEst >= 0 ? "+" : ""}${valueEst.toFixed(2)}`;
+      if (this.decisionMeta) {
+        if (this._decisionMetaMode !== "ppo" || !this._decisionMetaStrong || !this.decisionMeta.contains(this._decisionMetaStrong)) {
+          this.decisionMeta.textContent = "V(s) ";
+          const strong = document.createElement("strong");
+          strong.textContent = valText;
+          this.decisionMeta.appendChild(strong);
+          this._decisionMetaMode = "ppo";
+          this._decisionMetaStrong = strong;
+        } else if (this._decisionMetaStrong.textContent !== valText) {
+          this._decisionMetaStrong.textContent = valText;
+        }
+      }
     } else {
+      clearDecisionMeta();
       this.setHtml(this.decisionMeta, "Q-values");
     }
 
@@ -1000,17 +1067,47 @@ class SnakeLabApp {
     const chosen = Number.isInteger(this.state?.last_greedy_action) ? this.state.last_greedy_action : -1;
     const order = this.outputDisplayOrder();
     if (!values.length || !order.length) {
+      clearDecisionPills();
       this.setText(this.decisionText, "Ожидание первого шага...");
       return;
     }
-    const pills = order.map((idx) => {
+
+    const labels = this.outputLabels();
+    const pillKey = order.map((idx) => `${idx}:${labels[idx] ?? ""}`).join("|");
+    if (
+      this._decisionPillKey !== pillKey
+      || !this._decisionPillEls
+      || !this.decisionText.firstElementChild?.classList.contains("decision-pills")
+    ) {
+      const wrap = document.createElement("div");
+      wrap.className = "decision-pills";
+      const pillEls = new Map();
+      order.forEach((idx) => {
+        const pill = document.createElement("span");
+        pill.className = "decision-pill";
+        pill.title = labels[idx] ?? "";
+        const dirSpan = document.createElement("span");
+        dirSpan.className = "dir";
+        dirSpan.textContent = this.arrowForAction(idx);
+        const valSpan = document.createElement("span");
+        pill.appendChild(dirSpan);
+        pill.appendChild(valSpan);
+        wrap.appendChild(pill);
+        pillEls.set(idx, { pill, valSpan });
+      });
+      this.decisionText.replaceChildren(wrap);
+      this._decisionPillKey = pillKey;
+      this._decisionPillEls = pillEls;
+    }
+
+    order.forEach((idx) => {
+      const entry = this._decisionPillEls?.get(idx);
+      if (!entry) return;
       const val = Number(values[idx]);
       const valText = Number.isFinite(val) ? val.toFixed(2) : "-";
-      const cls = idx === chosen ? "decision-pill is-chosen" : "decision-pill";
-      const label = this.outputLabels()[idx] ?? "";
-      return `<span class="${cls}" title="${escapeText(label)}"><span class="dir">${this.arrowForAction(idx)}</span><span>${valText}</span></span>`;
-    }).join("");
-    this.setHtml(this.decisionText, `<div class="decision-pills">${pills}</div>`);
+      entry.pill.classList.toggle("is-chosen", idx === chosen);
+      if (entry.valSpan.textContent !== valText) entry.valSpan.textContent = valText;
+    });
   }
 
   buildDecisionText() {
@@ -1265,12 +1362,39 @@ class SnakeLabApp {
     const budget = Math.max(1, Number(this.state.stats?.hunger_budget ?? 1));
     const ratio = clamp(Number(this.state.stats?.hunger_ratio ?? steps / budget), 0, 1);
     const percentValue = Math.round(ratio * 100);
-    const className = ratio >= 0.9 ? "is-danger" : ratio >= 0.65 ? "is-warn" : "";
+    const toneClass = ratio >= 0.9 ? "is-danger" : ratio >= 0.65 ? "is-warn" : "";
     const text = `${Math.round(steps)}/${Math.round(budget)}`;
-    this.setHtml(
-      this.epsilonStat,
-      `<span class="ctrl-hunger ${className}" title="Шагов без яблока: ${Math.round(steps)} из ${Math.round(budget)}"><span class="ctrl-hunger-label">Голод</span><span class="ctrl-hunger-track"><span class="ctrl-hunger-fill" style="--hunger-width: ${percentValue}%"></span></span><span class="ctrl-hunger-val">${escapeText(text)}</span></span>`
-    );
+    const title = `Шагов без яблока: ${Math.round(steps)} из ${Math.round(budget)}`;
+
+    if (!this._hungerEls || !this.epsilonStat.contains(this._hungerEls.root)) {
+      const root = document.createElement("span");
+      root.className = "ctrl-hunger";
+      const label = document.createElement("span");
+      label.className = "ctrl-hunger-label";
+      label.textContent = "Голод";
+      const track = document.createElement("span");
+      track.className = "ctrl-hunger-track";
+      const fill = document.createElement("span");
+      fill.className = "ctrl-hunger-fill";
+      track.appendChild(fill);
+      const val = document.createElement("span");
+      val.className = "ctrl-hunger-val";
+      root.appendChild(label);
+      root.appendChild(track);
+      root.appendChild(val);
+      this.epsilonStat.replaceChildren(root);
+      this._hungerEls = { root, fill, val };
+    }
+
+    const { root, fill, val } = this._hungerEls;
+    const nextClass = toneClass ? `ctrl-hunger ${toneClass}` : "ctrl-hunger";
+    if (root.className !== nextClass) root.className = nextClass;
+    if (root.title !== title) root.title = title;
+    const widthVal = `${percentValue}%`;
+    if (fill.style.getPropertyValue("--hunger-width") !== widthVal) {
+      fill.style.setProperty("--hunger-width", widthVal);
+    }
+    if (val.textContent !== text) val.textContent = text;
   }
 
   updateStats() {
