@@ -17,6 +17,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
+import gc
 import json
 from pathlib import Path
 import re
@@ -112,7 +113,7 @@ from runtime_storage import (
     write_json_atomic,
 )
 from snake_env import SnakeEnv, relative_to_absolute
-from smart_agent import SmartH5Agent, smart_model_candidates
+from smart_agent import SmartH5Agent, latest_smart_model_path, smart_model_candidates
 from telemetry import (
     CHOICE_TO_SYMBOL,
     DEATH_TO_SYMBOL,
@@ -196,6 +197,108 @@ def resolve_device(mode: str) -> tuple[torch.device, str, str]:
     return torch.device("cpu"), "CPU", "CPU"
 
 
+def _freeze_gc_permanent_objects() -> None:
+    """Переводит постоянные объекты (модули Torch/Numba/TF, предзагруженные веса) вне Gen-2 GC."""
+    try:
+        gc.collect()
+        gc.freeze()
+    except Exception:
+        pass
+
+
+class LazySmartH5Agent:
+    """Ленивая обёртка над SmartH5Agent: не импортирует TensorFlow до реального выбора Zmey-smart."""
+
+    def __init__(self, runtime_dir: Path, static_root: Path, model_path: Path | None = None) -> None:
+        self.runtime_dir = runtime_dir
+        self.static_root = static_root
+        self._model_path: Path | None = model_path or latest_smart_model_path(runtime_dir)
+        self._impl: SmartH5Agent | None = None
+
+    @property
+    def model_path(self) -> Path | None:
+        return self._impl.model_path if self._impl is not None else self._model_path
+
+    @model_path.setter
+    def model_path(self, value: Path | None) -> None:
+        self._model_path = value
+        if self._impl is not None:
+            self._impl.model_path = value
+
+    @property
+    def loaded(self) -> bool:
+        return bool(self._impl is not None and self._impl.loaded)
+
+    @property
+    def error(self) -> str | None:
+        if self._impl is not None:
+            return self._impl.error
+        if self._model_path is None:
+            return "Файл .h5 не найден в .runtime"
+        return None
+
+    @property
+    def label(self) -> str:
+        if self._impl is not None:
+            return self._impl.label
+        if self._model_path is not None:
+            return f"Zmey-smart: {self._model_path.name}"
+        return "Zmey-smart .h5"
+
+    @property
+    def model(self) -> Any | None:
+        return self._impl.model if self._impl is not None else None
+
+    @property
+    def lookahead_counter(self) -> int:
+        return int(self._impl.lookahead_counter) if self._impl is not None else 0
+
+    @lookahead_counter.setter
+    def lookahead_counter(self, value: int) -> None:
+        if self._impl is not None:
+            self._impl.lookahead_counter = int(value)
+
+    def select_path_deferred(self, model_path: Path | None) -> None:
+        """Запоминает путь к .h5 без немедленного импорта TensorFlow."""
+        self._model_path = model_path
+        if self._impl is not None and model_path is not None:
+            self._impl.set_model_path(model_path)
+
+    def ensure_loaded(self) -> bool:
+        if self._impl is None:
+            if self._model_path is None:
+                self._model_path = latest_smart_model_path(self.runtime_dir)
+            if self._model_path is None:
+                return False
+            self._impl = SmartH5Agent(self.runtime_dir, self.static_root, model_path=self._model_path)
+            _freeze_gc_permanent_objects()
+            return bool(self._impl.loaded)
+        if not self._impl.loaded and self._model_path is not None:
+            self._impl.set_model_path(self._model_path)
+            _freeze_gc_permanent_objects()
+        return bool(self._impl.loaded)
+
+    def set_model_path(self, model_path: Path) -> None:
+        self._model_path = model_path
+        if self._impl is None:
+            self._impl = SmartH5Agent(self.runtime_dir, self.static_root, model_path=model_path)
+            _freeze_gc_permanent_objects()
+        else:
+            self._impl.set_model_path(model_path)
+
+    def select_action(self, game: SnakeEnv) -> tuple[int, np.ndarray, bool, int]:
+        self.ensure_loaded()
+        if self._impl is None:
+            return 0, np.zeros(len(MODEL_ACTION_LABELS), dtype=np.float32), False, 0
+        return self._impl.select_action(game)
+
+    def build_state(self, game: SnakeEnv) -> np.ndarray:
+        self.ensure_loaded()
+        if self._impl is None:
+            return np.zeros(40, dtype=np.float32)
+        return self._impl.build_state(game)
+
+
 class SnakeWebBackend:
     def __init__(self, force_cpu: bool = False) -> None:
         preferred_mode = "cpu"
@@ -236,7 +339,7 @@ class SnakeWebBackend:
         self.agent_kind = "dqn"
         self.agent: DQNAgent | PPOAgent = DQNAgent(device=self.device)
         self.training_runner: ParallelPPORunner | None = None
-        self.smart_agent = SmartH5Agent(RUNTIME_DIR, STATIC_ROOT)
+        self.smart_agent: Any = LazySmartH5Agent(RUNTIME_DIR, STATIC_ROOT)
         self.running = True
         self.training = False
         self.mode = "ai"
@@ -280,6 +383,7 @@ class SnakeWebBackend:
         self._update_frame_cache()
 
         self._preload_native_agent_slots(blocking=True)
+        _freeze_gc_permanent_objects()
         self.thread = threading.Thread(target=self._simulation_loop, daemon=True)
         self.ppo_thread = threading.Thread(target=self._ppo_training_loop, daemon=True)
         self.thread.start()
@@ -490,46 +594,53 @@ class SnakeWebBackend:
         self.training_display_index = 0
 
     def _smart_models_payload(self) -> list[dict[str, Any]]:
-        active_path = self.smart_agent.model_path.resolve() if self.smart_agent.model_path else None
+        active_path = self.smart_agent.model_path
+        active_name = active_path.name if active_path else ""
         now = time.monotonic()
-        
-        # Гарантируем существование папки перед сканированием
+        ttl = 3.0 if self.mode == "smart" else 30.0
+
+        # Сначала проверяем TTL кэша, чтобы не дёргать файловую систему под self.lock на каждом /api/state
+        if self._smart_models_cache_at > 0.0 and (now - self._smart_models_cache_at) < ttl:
+            return [
+                {**m, "active": bool(active_name and m.get("name") == active_name)}
+                for m in self._smart_models_cache
+            ]
+
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        
         try:
             candidates = smart_model_candidates(RUNTIME_DIR)
             cache_key = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in candidates)
         except OSError:
             candidates = []
             cache_key = ()
-            
-        # Возвращаем кэш только если директория не менялась и кэш валиден
-        if self._smart_models_cache and now - self._smart_models_cache_at < 3.0 and cache_key == self._smart_models_cache_key:
-            active_name = active_path.name if active_path else ""
+
+        if self._smart_models_cache_at > 0.0 and cache_key == self._smart_models_cache_key:
+            self._smart_models_cache_at = now
             return [
                 {**m, "active": bool(active_name and m.get("name") == active_name)}
                 for m in self._smart_models_cache
             ]
 
+        resolved_active = active_path.resolve() if active_path else None
         models: list[dict[str, Any]] = []
         for path in candidates:
             try:
                 resolved = path.resolve()
             except OSError:
                 resolved = path
-                
+
             epoch_match = re.search(r"epoch[_-]?(\d+)", path.stem, re.IGNORECASE)
             epoch = int(epoch_match.group(1)) if epoch_match else None
-            
+
             models.append({
                 "name": path.name,
                 "path": str(path),
-                "active": bool(active_path and resolved == active_path),
+                "active": bool(resolved_active and resolved == resolved_active),
                 "size": path.stat().st_size if path.exists() else 0,
                 "epoch": epoch,
                 "label": f"epoch {epoch}" if epoch is not None else path.stem,
             })
-            
+
         self._smart_models_cache = models
         self._smart_models_cache_at = now
         self._smart_models_cache_key = cache_key
@@ -659,7 +770,8 @@ class SnakeWebBackend:
                                         agent_ref.best_fill_by_board[ep_board] = fill_r
                         has_victory = any(item.get("reason") == "victory" for item in completed)
                         if new_best_policy or did_update or has_victory:
-                            self._schedule_save(urgent=has_victory)
+                            # Не сбрасываем троттлинг SAVE_THROTTLE_SECONDS на каждой победе (при ~90% winrate это 1 сохранение/сек)
+                            self._schedule_save(urgent=new_best_policy)
 
             speed = int(self.speed)
             if speed < 32:
@@ -1227,11 +1339,13 @@ class SnakeWebBackend:
             candidate = (RUNTIME_DIR / Path(smart_model).name).resolve()
             try:
                 if candidate.parent == RUNTIME_DIR.resolve() and candidate.suffix.lower() == ".h5" and candidate.exists():
-                    self.smart_agent.set_model_path(candidate)
+                    self.smart_agent.select_path_deferred(candidate)
             except OSError:
                 pass
 
         mode = str(payload.get("mode", self.mode))
+        if mode == "smart":
+            self.smart_agent.ensure_loaded()
         if mode == "smart" and self.smart_agent.loaded:
             self.mode = "smart"
         else:
@@ -1750,19 +1864,126 @@ class SnakeWebBackend:
         next_board_size = BOARD_SIZES[(current + 1) % len(BOARD_SIZES)]
         return self._set_board_size(next_board_size)
 
+    def _build_ppo_network_payload(
+        self,
+        agent: PPOAgent,
+        state: np.ndarray,
+        ego_map: np.ndarray | None,
+        global_signal_labels: list[str],
+        expected_signal_count: int,
+    ) -> dict[str, Any]:
+        """Строит граф сети PPO через inference_net без удержания self.lock."""
+        started_at = time.perf_counter()
+        try:
+            snapshot = agent.snapshot(state, ego_map=ego_map, use_inference_net=True)
+            net = agent.inference_net
+            net_h1 = int(getattr(net, "hidden1_size", HIDDEN_LAYER_1))
+            net_h2 = int(getattr(net, "hidden2_size", HIDDEN_LAYER_2))
+            input_values = np.asarray(snapshot.get("input", np.zeros(expected_signal_count)), dtype=np.float32)
+            hidden1_values = np.asarray(snapshot.get("hidden1", np.zeros(net_h1)), dtype=np.float32)
+            hidden2_values = np.asarray(snapshot.get("hidden2", np.zeros(net_h2)), dtype=np.float32)
+            output_values = np.asarray(snapshot.get("output", np.zeros(len(MODEL_ACTION_LABELS))), dtype=np.float32)
+            value_values = np.asarray(snapshot.get("value", np.array([], dtype=np.float32)), dtype=np.float32)
+
+            input_hidden1_connections: list[dict[str, float | int]] = []
+            hidden1_hidden2_connections: list[dict[str, float | int]] = []
+            hidden2_output_connections: list[dict[str, float | int]] = []
+            hidden2_value_connections: list[dict[str, float | int]] = []
+
+            try:
+                with agent._inference_lock:
+                    w_in_h1 = (
+                        net.hidden1_layer.weight.detach()[:, : len(input_values)].cpu().numpy().copy()
+                        if hasattr(net, "hidden1_layer")
+                        else None
+                    )
+                    w_h1_h2 = (
+                        net.hidden2_layer.weight.detach().cpu().numpy().copy()
+                        if (hasattr(net, "hidden1_layer") and hasattr(net, "hidden2_layer"))
+                        else None
+                    )
+                    w_out = (
+                        net.output.weight.detach().cpu().numpy().copy()
+                        if hasattr(net, "output")
+                        else None
+                    )
+                    w_val = (
+                        net.value_head.weight.detach().cpu().numpy().copy()
+                        if hasattr(net, "value_head")
+                        else None
+                    )
+
+                if w_in_h1 is not None:
+                    input_hidden1_connections = build_connection_payload(
+                        input_values, hidden1_values, w_in_h1, len(input_values), 14, 48
+                    )
+                if w_h1_h2 is not None:
+                    hidden1_hidden2_connections = build_connection_payload(
+                        hidden1_values, hidden2_values, w_h1_h2, 14, 10, 90
+                    )
+                if w_out is not None:
+                    hidden2_output_connections = build_connection_payload(
+                        hidden2_values, output_values, w_out, 10, len(output_values), 30
+                    )
+                if w_val is not None:
+                    val_source = np.asarray(snapshot.get("critic_hidden2", hidden2_values), dtype=np.float32)
+                    hidden2_value_connections = build_connection_payload(
+                        val_source, value_values, w_val, 10, len(value_values), 16
+                    )
+            except Exception as e:
+                log_perf("network_payload_weight_error", 0.0, error=str(e))
+
+            payload = {
+                "global_signals": {
+                    "labels": global_signal_labels,
+                    "values": input_values.tolist(),
+                },
+                "ego_map": ego_map.tolist() if ego_map is not None else None,
+                "hidden1": hidden1_values.tolist(),
+                "hidden2": hidden2_values.tolist(),
+                "output": output_values.tolist(),
+                "value": value_values.tolist(),
+                "connections": {
+                    "global_hidden1": input_hidden1_connections,
+                    "hidden1_hidden2": hidden1_hidden2_connections,
+                    "hidden2_output": hidden2_output_connections,
+                    "hidden2_value": hidden2_value_connections,
+                },
+            }
+            self._network_payload_cache = payload
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            if elapsed_ms >= SLOW_NETWORK_MS:
+                log_perf("slow_network_payload", elapsed_ms, cache=False, locked=False, dense=False)
+            return payload
+        except Exception as e:
+            log_perf("network_payload_error", 0.0, error=str(e))
+            return {
+                "global_signals": {"labels": global_signal_labels, "values": []},
+                "hidden1": [], "hidden2": [], "output": [], "value": [],
+                "connections": {"global_hidden1": [], "hidden1_hidden2": [], "hidden2_output": [], "hidden2_value": []},
+            }
+
     def _network_payload(self) -> dict[str, Any]:
         if self.mode == "smart":
             payload = build_smart_network_payload(self.smart_agent, self.game)
             self._network_payload_cache = payload
             return payload
-        
-        started_at = time.perf_counter()
-        cache_used = False
+
         global_signal_labels = self._current_signal_labels()
         expected_signal_count = self._expected_state_size()
-        
         self._ensure_runtime_consistency()
-        use_ppo_inference = self.agent_kind == "ppo" and isinstance(self.agent, PPOAgent)
+        if self.agent_kind == "ppo" and isinstance(self.agent, PPOAgent):
+            return self._build_ppo_network_payload(
+                self.agent,
+                self.last_state.copy(),
+                self.game.get_egocentric_map().copy(),
+                global_signal_labels,
+                expected_signal_count,
+            )
+
+        started_at = time.perf_counter()
+        cache_used = False
+        use_ppo_inference = False
         acquired_agent_lock = False
         if not use_ppo_inference:
             acquired_agent_lock = self.agent_lock.acquire(timeout=0.02 if self.running else -1)
@@ -2139,6 +2360,8 @@ class SnakeWebBackend:
                 return self._busy_state_snapshot()
             self.lock.acquire()
             acquired = True
+        deferred_ppo_network: tuple[PPOAgent, np.ndarray, np.ndarray, list[str], int] | None = None
+        snapshot_frame_id = -1
         try:
             # Under lock, check if we already have this snapshot cached for the current frame
             cached = self._snapshot_cache.get((include_network, include_details))
@@ -2148,11 +2371,22 @@ class SnakeWebBackend:
                 if elapsed_ms >= SLOW_API_MS:
                     log_perf("slow_state_snapshot", elapsed_ms, cache=cache_used, network=include_network, details=include_details, running=self.running, training=self.training)
                 return dict(cached)
-                
+
             self._ensure_runtime_consistency()
             self._sync_network_source()
-            network_payload = self._network_payload() if include_network else None
             is_smart_mode = self.mode == "smart"
+            snapshot_frame_id = self.frame_id
+            if include_network and not is_smart_mode and self.agent_kind == "ppo" and isinstance(self.agent, PPOAgent):
+                deferred_ppo_network = (
+                    self.agent,
+                    self.last_state.copy(),
+                    self.game.get_egocentric_map().copy(),
+                    self._current_signal_labels(),
+                    self._expected_state_size(),
+                )
+                network_payload = None
+            else:
+                network_payload = self._network_payload() if include_network else None
             payload = {
                 "device_kind": self.device_kind,
                 "device_label": self.device_label,
@@ -2228,14 +2462,21 @@ class SnakeWebBackend:
                     "decision_stats": export_decision_stats(self.decision_stats),
                     "history": [item.to_dict() for item in self.history],
                 })
-            self._snapshot_cache[(include_network, include_details)] = payload
-            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
-            if elapsed_ms >= SLOW_API_MS:
-                log_perf("slow_state_snapshot", elapsed_ms, cache=cache_used, network=include_network, details=include_details, running=self.running, training=self.training)
-            return payload
+            if deferred_ppo_network is None:
+                self._snapshot_cache[(include_network, include_details)] = payload
         finally:
             if acquired:
                 self.lock.release()
+
+        if deferred_ppo_network is not None:
+            payload["network"] = self._build_ppo_network_payload(*deferred_ppo_network)
+            if self.frame_id == snapshot_frame_id:
+                self._snapshot_cache[(include_network, include_details)] = payload
+
+        elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+        if elapsed_ms >= SLOW_API_MS:
+            log_perf("slow_state_snapshot", elapsed_ms, cache=cache_used, network=include_network, details=include_details, running=self.running, training=self.training)
+        return payload
 
     def _active_eval_kind(self) -> str:
         return "smart" if self.mode == "smart" else str(self.agent_kind)
@@ -2422,9 +2663,9 @@ class SnakeWebBackend:
                     self.training = False
                     with self._pause_ppo_worker():
                         pass
-                # Перезагружаем модель если путь есть, но модель не загружена
-                if value == "smart" and not self.smart_agent.loaded and self.smart_agent.model_path:
-                    self.smart_agent.set_model_path(self.smart_agent.model_path)
+                # Загружаем Keras-модель лениво только при реальном переключении в режим smart
+                if value == "smart" and not self.smart_agent.loaded:
+                    self.smart_agent.ensure_loaded()
                 
                 if value == "smart" and not self.smart_agent.loaded:
                     # Разрешаем выбор режима smart даже без модели для демонстрации

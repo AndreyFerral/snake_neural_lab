@@ -581,7 +581,8 @@ class SnakeLabApp {
     try {
       const payload = { type };
       if (value !== undefined) payload.value = value;
-      const response = await apiJson("/api/command", { method: "POST", body: JSON.stringify(payload), timeoutMs: type === "set_smart_model" ? 10000 : 2500 });
+      const isSmartLoad = type === "set_smart_model" || (type === "set_mode" && value === "smart");
+      const response = await apiJson("/api/command", { method: "POST", body: JSON.stringify(payload), timeoutMs: isSmartLoad ? 15000 : 2500 });
       if (response.busy && type === "toggle_training" && this.state) {
         this.state.training = Boolean(value);
         this.state.mode = "ai";
