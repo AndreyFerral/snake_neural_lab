@@ -199,6 +199,7 @@ class PPOAgent:
         self.best_avg_score: float = 0.0
         self.best_fill_ratio: float = 0.0
         self.best_fill_by_board: dict[int, float] = {}
+        self._secondary_fill_windows: dict[int, Deque[float]] = {}
         self.best_policy_state: dict[str, torch.Tensor] | None = None
         self.best_policy_updates: int = 0
         self._episodes_since_best_check: int = 0
@@ -335,6 +336,7 @@ class PPOAgent:
             self.best_avg_score = 0.0
             self.best_fill_ratio = 0.0
             self.best_fill_by_board.clear()
+            self._secondary_fill_windows.clear()
             self.best_policy_state = None
             self.best_policy_updates = 0
             self._board_adapt_boost = 0.0
@@ -428,6 +430,28 @@ class PPOAgent:
             else:
                 self._degradation_streak = 0
         return False
+
+    def record_secondary_episode(self, score: int, board_size: int) -> float:
+        """Обновляет best_fill_by_board для второстепенной карты мультиборда по скользящему среднему.
+
+        Защищает расписание LR/entropy от преждевременной заморозки из-за 1 случайной победы
+        на большой карте (требует минимум 10 полных эпизодов в окне из 20).
+        """
+        bs = max(3, int(board_size))
+        fill_ratio = min(1.0, float(int(score) + 3) / float(bs * bs))
+        win = self._secondary_fill_windows.get(bs)
+        if win is None:
+            win = deque(maxlen=20)
+            self._secondary_fill_windows[bs] = win
+        win.append(fill_ratio)
+        if len(win) < 10:
+            return float(self.best_fill_by_board.get(bs, 0.0))
+        avg_fill = float(sum(win)) / float(len(win))
+        prev = float(self.best_fill_by_board.get(bs, 0.0))
+        if avg_fill > prev:
+            self.best_fill_by_board[bs] = avg_fill
+            return avg_fill
+        return prev
 
     @property
     def ema_active(self) -> bool:

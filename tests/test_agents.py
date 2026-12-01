@@ -546,6 +546,20 @@ class TestAgents(unittest.TestCase):
         agent.optimize()
         self.assertLess(agent.optimizer.param_groups[0]["lr"], 0.001)
 
+    def test_ppo_secondary_board_rolling_avg_prevents_lr_freeze(self) -> None:
+        agent = PPOAgent(device=torch.device("cpu"))
+        agent.total_updates = 800
+        lr_before = agent._current_lr()
+        # A single lucky 15x15 victory must NOT set best_fill_by_board[15]=1.0 or freeze LR
+        agent.record_secondary_episode(222, board_size=15)
+        self.assertEqual(agent.best_fill_by_board.get(15, 0.0), 0.0)
+        self.assertAlmostEqual(agent._current_lr(), lr_before, places=8)
+        # 10 consistent high episodes DO update best_fill_by_board[15] via rolling mean
+        for _ in range(9):
+            agent.record_secondary_episode(200, board_size=15)
+        self.assertGreater(agent.best_fill_by_board.get(15, 0.0), 0.90)
+        self.assertLess(agent.best_fill_by_board.get(15, 0.0), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -790,10 +790,7 @@ class SnakeWebBackend:
                                     ):
                                         new_best_policy = True
                                 else:
-                                    fill_r = min(1.0, float(ep_score + 3) / float(max(9, ep_board * ep_board)))
-                                    prev_b = float(agent_ref.best_fill_by_board.get(ep_board, 0.0))
-                                    if fill_r > prev_b:
-                                        agent_ref.best_fill_by_board[ep_board] = fill_r
+                                    agent_ref.record_secondary_episode(ep_score, board_size=ep_board)
                         has_victory = any(item.get("reason") == "victory" for item in completed)
                         if new_best_policy or did_update or has_victory:
                             # Не сбрасываем троттлинг SAVE_THROTTLE_SECONDS на каждой победе (при ~90% winrate это 1 сохранение/сек)
@@ -1032,10 +1029,7 @@ class SnakeWebBackend:
                         ):
                             new_best_policy = True
                     else:
-                        fill_r = min(1.0, float(ep_score + 3) / float(max(9, ep_board * ep_board)))
-                        prev_b = float(self.agent.best_fill_by_board.get(ep_board, 0.0))
-                        if fill_r > prev_b:
-                            self.agent.best_fill_by_board[ep_board] = fill_r
+                        self.agent.record_secondary_episode(ep_score, board_size=ep_board)
 
         if (
             new_best_policy
