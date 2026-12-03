@@ -305,6 +305,10 @@ const SnakeRenderers = {
     fill_ratio: "Доля заполнения поля змейкой (длина / площадь)",
     food_dist_norm: "Нормированное манхэттенское расстояние до яблока",
     tail_dist_norm: "Нормированное манхэттенское расстояние до хвоста",
+    hunger_ratio: "Непрерывная доля израсходованного лимита голода",
+    prev_act_forward: "Предыдущий шаг был прямо",
+    prev_act_left: "Предыдущий шаг был влево",
+    prev_act_right: "Предыдущий шаг был вправо",
     sm_food_east: "Zmey-smart: еда правее головы (x)",
     sm_food_west: "Zmey-smart: еда левее головы (x)",
     sm_food_south: "Zmey-smart: еда ниже головы (y)",
@@ -555,7 +559,7 @@ const SnakeRenderers = {
     const contentBottom = height - 14;
     const contentHeight = Math.max(200, contentBottom - contentTop);
 
-    const inputWidth = clamp(Math.round(width * 0.30), 236, 336);
+    const inputWidth = clamp(Math.round(width * 0.31), 248, 320);
     const inputX = padX;
     const groupPadding = 8;
     const pillGap = 7;
@@ -575,7 +579,8 @@ const SnakeRenderers = {
         title: "Состояние",
         rows: [
           ["endgame", "hunger_high", "hunger_critical", "board_split"],
-          ["fill_ratio", "food_dist_norm", "tail_dist_norm"]
+          ["fill_ratio", "food_dist_norm", "tail_dist_norm", "hunger_ratio"],
+          ["prev_act_forward", "prev_act_left", "prev_act_right"]
         ]
       },
       {
@@ -683,7 +688,7 @@ const SnakeRenderers = {
       ? clamp(Math.floor(Math.min(rightCardWidth - 28, contentHeight - policyCardH - rightGroupGap - 54)), 88, 132)
       : 0;
     const mapGridSize = showEgoMapCard
-      ? Math.max(egoMapCols * 8, Math.floor(rawMapGridSize / egoMapCols) * egoMapCols)
+      ? Math.max(egoMapCols * 6, Math.floor(rawMapGridSize / egoMapCols) * egoMapCols)
       : 0;
     const mapCardH = showEgoMapCard ? (24 + mapGridSize + 22) : 0;
     const totalRightStackH = showEgoMapCard ? (policyCardH + rightGroupGap + mapCardH) : 0;
@@ -714,12 +719,12 @@ const SnakeRenderers = {
     if (globalSignalLabels.length) {
       const totalRows = signalGroups.reduce((sum, g) => sum + g.rows.length, 0);
       const groupCount = signalGroups.length;
-      const groupGap = totalRows > 10 ? 6 : 8;
-      const groupHeaderH = 21;
-      const groupBottomPad = 4;
+      const groupGap = totalRows > 10 ? 7 : 9;
+      const groupHeaderH = 20;
+      const groupBottomPad = 6;
       const availableForRows = contentHeight - groupCount * (groupHeaderH + groupBottomPad) - Math.max(0, groupCount - 1) * groupGap;
-      const rowUnit = Math.min(31, Math.max(24, Math.floor(availableForRows / Math.max(1, totalRows))));
-      const pillVerticalGap = rowUnit >= 28 ? 10 : 7;
+      const rowUnit = Math.min(31, Math.max(25, Math.floor(availableForRows / Math.max(1, totalRows))));
+      const pillVerticalGap = rowUnit >= 28 ? 10 : 8;
       const pillHeight = rowUnit - pillVerticalGap;
       const totalSignalHeight = totalRows * rowUnit + groupCount * (groupHeaderH + groupBottomPad) + Math.max(0, groupCount - 1) * groupGap;
       let currentY = contentTop + Math.max(0, (contentHeight - totalSignalHeight) / 2);
@@ -766,24 +771,29 @@ const SnakeRenderers = {
 
             const displayValue = Math.abs(value - Math.round(value)) < 0.005 ? String(Math.round(value)) : value.toFixed(2);
             const shortText = formatSignalLabel(label);
-            ctx.font = "700 11px Aptos, Trebuchet MS, sans-serif";
             ctx.textBaseline = "middle";
-            ctx.textAlign = "left";
-            ctx.fillStyle = "#edf6f9";
-            ctx.fillText(shortText, x + 6, y + pillHeight / 2 + 0.5);
-
+            ctx.font = "700 10.5px Aptos, Trebuchet MS, sans-serif";
+            const valueWidth = ctx.measureText(displayValue).width;
             ctx.textAlign = "right";
             ctx.fillStyle = value > 0.66 ? "#ffd185" : value > 0.05 ? "#7fe4c1" : "#9db3be";
-            ctx.fillText(displayValue, x + pillWidth - 6, y + pillHeight / 2 + 0.5);
+            ctx.fillText(displayValue, x + pillWidth - 5.5, y + pillHeight / 2 + 0.5);
+
+            ctx.font = "600 10.5px Aptos, Trebuchet MS, sans-serif";
+            ctx.textAlign = "left";
+            ctx.fillStyle = "#d8e6ed";
+            const maxLabelWidth = Math.max(14, pillWidth - 11 - valueWidth - 4);
+            ctx.fillText(shortText, x + 5.5, y + pillHeight / 2 + 0.5, maxLabelWidth);
 
             const isLastInRow = colIndex === cols - 1;
-            // Маршрутизируем линии не по тексту чипов, а по межстрочным желобкам
+            // Маршрутизируем линии строго по центру межстрочных желобков, не задевая чипы
             let laneY = y + pillHeight / 2;
             if (!isLastInRow) {
+              const gutterHalf = pillVerticalGap * 0.5;
+              const spread = Math.min(1.1, Math.max(0, (pillVerticalGap - 5) * 0.25));
               if (colIndex < Math.ceil((cols - 1) / 2)) {
-                laneY = y - Math.min(4.5, pillVerticalGap * 0.45) + colIndex * 1.6;
+                laneY = y - gutterHalf + (colIndex === 0 ? -spread * 0.5 : spread * 0.5);
               } else {
-                laneY = y + pillHeight + Math.min(4.5, pillVerticalGap * 0.45);
+                laneY = y + pillHeight + gutterHalf;
               }
             }
             const portX = x + pillWidth;
@@ -955,6 +965,8 @@ const SnakeRenderers = {
     const chBody = egoMap[1] || [];
     const chFood = egoMap[2] || [];
     const chReach = egoMap[3] || [];
+    const chTailTip = egoMap[4] || [];
+    const chHeat = egoMap[5] || [];
     const rows = chWall.length || 11;
     const cols = (chWall[0] && chWall[0].length) || 11;
     const gx = x + Math.round((cardW - gridSize) / 2);
@@ -983,11 +995,18 @@ const SnakeRenderers = {
         const body = Number(chBody?.[r]?.[c] ?? 0);
         const food = Number(chFood?.[r]?.[c] ?? 0);
         const reach = Number(chReach?.[r]?.[c] ?? 0);
+        const tailTip = Number(chTailTip?.[r]?.[c] ?? 0);
+        const heat = Number(chHeat?.[r]?.[c] ?? 0);
 
         let fill = reach > 0.5 ? "rgba(127, 208, 255, 0.14)" : "rgba(255, 104, 124, 0.10)";
+        if (heat > 0.05 && reach > 0.5) {
+          const hAlpha = clamp(0.14 + heat * 0.35, 0.14, 0.49);
+          fill = `rgba(255, 196, 102, ${hAlpha.toFixed(2)})`;
+        }
         if (wall > 0.5) fill = "#2b3e50";
         else if (food > 0.5) fill = "#ff687c";
         else if (r === centerR && c === centerC) fill = "#ffcf66";
+        else if (tailTip > 0.5) fill = "#7df9ff";
         else if (body > 0.0) {
           const alpha = clamp(0.28 + body * 0.72, 0.28, 1.0);
           fill = `rgba(92, 214, 173, ${alpha.toFixed(2)})`;
@@ -1006,19 +1025,22 @@ const SnakeRenderers = {
 
     const legendY = gy + gridSize + 12;
     const legendItems = [
-      ["#ffcf66", "Гол."],
+      ["#ffcf66", "Голова"],
       ["#ff687c", "Еда"],
       ["#5cd6ad", "Тело"],
     ];
-    const stepX = Math.floor(gridSize / legendItems.length);
     ctx.font = "500 9.5px Aptos, Trebuchet MS, sans-serif";
     ctx.textBaseline = "middle";
+    const itemWidths = legendItems.map(([, label]) => 9 + ctx.measureText(label).width);
+    const totalItemWidth = itemWidths.reduce((sum, w) => sum + w, 0);
+    const gap = Math.max(4, (gridSize - totalItemWidth) / Math.max(1, legendItems.length - 1));
+    let lx = gx + Math.max(0, (gridSize - (totalItemWidth + gap * (legendItems.length - 1))) / 2);
     legendItems.forEach(([color, label], idx) => {
-      const lx = gx + idx * stepX + 3;
       ctx.fillStyle = color;
       ctx.fillRect(lx, legendY - 3, 6, 6);
       ctx.fillStyle = "#b4c7cf";
       ctx.fillText(label, lx + 9, legendY);
+      lx += itemWidths[idx] + gap;
     });
     ctx.restore();
   },
@@ -1230,7 +1252,7 @@ const SnakeRenderers = {
     drawSeries(fitnesses, "#7fd0ff", "0f", mapFitnessY);
     drawLineSeries(scoreAverage20, "#edf6f9", mapMainY);
 
-    [["Счет", "#5cd6ad", padLeft], ["Награда", "#ffb347", padLeft + 84], ["Срд счет", "#edf6f9", padLeft + 190], [metricLabel, "#7fd0ff", width - padRight - 76]].forEach(([label, color, x]) => {
+    [["Счет", "#5cd6ad", padLeft], ["Награда", "#ffb347", padLeft + 84], ["Средний", "#edf6f9", padLeft + 190], [metricLabel, "#7fd0ff", width - padRight - 76]].forEach(([label, color, x]) => {
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.arc(x, 18, 5, 0, Math.PI * 2);

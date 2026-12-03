@@ -12,8 +12,14 @@ class SnakeLabApp {
 
     this.agentModeSelect = document.getElementById("agentMode");
     this.smartModelControl = document.getElementById("smartModelControl");
-    this.smartModelSelect = document.getElementById("smartModel");
+    this.smartModelTrigger = document.getElementById("smartModelTrigger");
+    this.smartModelActiveLabel = document.getElementById("smartModelActiveLabel");
+    this.smartModelPopover = document.getElementById("smartModelPopover");
+    this.smartModelCount = document.getElementById("smartModelCount");
+    this.smartModelList = document.getElementById("smartModelList");
     this.boardSizeSelect = document.getElementById("boardSize");
+    this.speedControl = document.getElementById("speedControl");
+    this.speedPresetLabel = document.getElementById("speedPresetLabel");
     this.speedRange = document.getElementById("speedRange");
     this.runToggle = document.getElementById("runToggle");
     this.aiModeButton = document.getElementById("aiMode");
@@ -23,8 +29,20 @@ class SnakeLabApp {
     this.resetAgentButton = document.getElementById("resetAgent");
     this.restartBackendButton = document.getElementById("restartBackend");
     this.shutdownBackendButton = document.getElementById("shutdownBackend");
-    this.ppoMultiboardControl = document.getElementById("ppoMultiboardControl");
-    this.ppoMultiboardCheckbox = document.getElementById("ppoMultiboard");
+    this.weightHeaderDivider = document.getElementById("weightHeaderDivider");
+    this.weightFileControl = document.getElementById("weightFileControl");
+    this.weightMenuTrigger = document.getElementById("weightMenuTrigger");
+    this.weightActiveLabel = document.getElementById("weightActiveLabel");
+    this.weightMultiboardTag = document.getElementById("weightMultiboardTag");
+    this.weightPopover = document.getElementById("weightPopover");
+    this.weightPopoverTitle = document.getElementById("weightPopoverTitle");
+    this.weightFileCount = document.getElementById("weightFileCount");
+    this.weightFileList = document.getElementById("weightFileList");
+    this.weightCreateForm = document.getElementById("weightCreateForm");
+    this.weightNameInput = document.getElementById("weightNameInput");
+    this.weightCreateMbBtn = document.getElementById("weightCreateMbBtn");
+    this.weightCreateNewBtn = document.getElementById("weightCreateNewBtn");
+    this.weightCreateCopyBtn = document.getElementById("weightCreateCopyBtn");
 
     this.networkPanel = document.getElementById("networkPanel");
     this.networkGraphCard = document.getElementById("networkGraphCard");
@@ -52,6 +70,8 @@ class SnakeLabApp {
 
     this.decisionText = document.getElementById("decisionText");
     this.decisionStatsTable = document.getElementById("decisionStatsTable");
+    this.deathHeaderBadges = document.getElementById("deathHeaderBadges");
+    this.deathEmptyState = document.getElementById("deathEmptyState");
     this.deathSnapshotMeta = document.getElementById("deathSnapshotMeta");
     this.deathChoiceMeta = document.getElementById("deathChoiceMeta");
     this.deathStepTimeline = document.getElementById("deathStepTimeline");
@@ -70,6 +90,13 @@ class SnakeLabApp {
     this._decisionPillEls = null;
     this.isFetching = false;
     this.isFetchingFrame = false;
+    this.pendingInspectRefresh = false;
+    this.pendingForceRefresh = null;
+    this.commandEpoch = 0;
+    this.pendingCommands = 0;
+    this.backendBootId = "";
+    this.restartWatchActive = false;
+    this.speedDragging = false;
     this.speedDebounce = null;
     this.pollHandle = null;
     this.framePollHandle = null;
@@ -91,6 +118,7 @@ class SnakeLabApp {
     this.lastNetworkRenderAt = -Infinity;
     this.lastChartRenderAt = -Infinity;
     this.lastNetworkPayloadAt = 0;
+    this.lastNetworkFrameId = -1;
     this.lastDetailPayloadAt = 0;
     this.lastPanelRenderAt = -Infinity;
     this.lastSnapshotRenderAt = -Infinity;
@@ -105,9 +133,17 @@ class SnakeLabApp {
     this.lastRewardRulesMarkup = "";
     this.lastDecisionStatsMarkup = "";
     this.agentModeFocused = false;
-    this.smartModelFocused = false;
     this.smartContextActive = false;
-    this.lastSmartModelMarkup = "";
+    this.smartModelPopoverOpen = false;
+    this.lastSmartModelSignature = "";
+    this.weightPopoverOpen = false;
+    this.weightRenamingFile = null;
+    this.weightRenderedRenameFile = null;
+    this.weightDeleteConfirmFile = null;
+    this.weightDeleteConfirmTimer = null;
+    this.weightCreateSubmitMode = "new";
+    this.weightCreateMultiboard = true;
+    this.lastWeightListSignature = "";
     this.renderFrameHandle = null;
     this.renderFrameScheduledAt = 0;
     this.liveFrameRenderHandle = null;
@@ -219,6 +255,7 @@ class SnakeLabApp {
   nextFramePollDelay() {
     if (document.hidden) return FRAME_HIDDEN_POLL_MS;
     if (!this.state || this.state.running) return 32;
+    if (this.state.stats?.eval_running) return 250;
     return FRAME_IDLE_POLL_MS;
   }
 
@@ -299,6 +336,19 @@ class SnakeLabApp {
 
   applyIncomingFrameState(frameState) {
     if (!frameState || typeof frameState !== "object") return;
+    if (this.pendingCommands > 0 || this.restartWatchActive) return;
+    if (frameState.boot_id) {
+      if (this.backendBootId && frameState.boot_id !== this.backendBootId) {
+        this.backendBootId = String(frameState.boot_id);
+        this.state = null;
+        this.lastNetworkFrameId = -1;
+        this.restartPendingUntil = 0;
+        this.forceNextVisualRefresh();
+        this.refreshState({ forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() });
+        return;
+      }
+      if (!this.backendBootId) this.backendBootId = String(frameState.boot_id);
+    }
     const previousFrameId = Number(this.state?.frame_id ?? -1);
     const nextFrameId = Number(frameState?.frame_id ?? previousFrameId);
     if (Number.isFinite(previousFrameId) && Number.isFinite(nextFrameId) && nextFrameId <= previousFrameId && this.state) {
@@ -310,6 +360,10 @@ class SnakeLabApp {
     this.ingestGameFrame(this.state);
     this.updateGameHeaderMeta();
     this.scheduleRender();
+    if (this.state?.running && this.getCurrentSpeedPreset().id === 1 && !document.hidden) {
+      if (this.isFetching) this.pendingInspectRefresh = true;
+      else this.refreshState({ forceNetwork: this.shouldUseNetworkVisuals(), forceDetails: true });
+    }
   }
 
   updateGameHeaderMeta() {
@@ -330,7 +384,8 @@ class SnakeLabApp {
     const nextGame = state?.game;
     if (!nextGame || !Array.isArray(nextGame.snake)) return;
     const now = performance.now();
-    const visualSpeed = Math.max(1, Number(state?.visual_speed ?? state?.speed ?? 8));
+    const preset = this.getCurrentSpeedPreset();
+    const visualSpeed = Math.max(0.5, Number(state?.visual_speed ?? preset.aiFps));
     const nominalMs = clamp(1000 / visualSpeed, 16, 1000);
     const prev = this.currGameSnapshot;
 
@@ -498,12 +553,35 @@ class SnakeLabApp {
     this.agentModeSelect?.addEventListener("focus", () => { this.agentModeFocused = true; });
     this.agentModeSelect?.addEventListener("blur", () => { this.agentModeFocused = false; });
     this.agentModeSelect?.addEventListener("pointerdown", () => { this.agentModeFocused = true; });
-    this.smartModelSelect?.addEventListener("change", () => { const selectedModel = this.smartModelSelect.value; if (selectedModel) this.sendCommand("set_smart_model", selectedModel, this.smartModelSelect); });
-    this.smartModelSelect?.addEventListener("focus", () => { this.smartModelFocused = true; });
-    this.smartModelSelect?.addEventListener("blur", () => { this.smartModelFocused = false; });
-    this.smartModelSelect?.addEventListener("pointerdown", () => { this.smartModelFocused = true; });
+    this.smartModelTrigger?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.toggleSmartModelPopover();
+    });
+    this.smartModelPopover?.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+    this.smartModelList?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const row = target?.closest(".weight-row[data-smart-model]");
+      const selectedModel = row?.getAttribute("data-smart-model") || "";
+      if (!selectedModel) return;
+      this.closeSmartModelPopover();
+      const activeModel = String(this.state?.smart_model?.name ?? "");
+      if (selectedModel !== activeModel) {
+        this.sendCommand("set_smart_model", selectedModel, this.smartModelTrigger);
+      }
+    });
     this.boardSizeSelect?.addEventListener("change", () => { this.sendCommand("set_board_size", Number(this.boardSizeSelect.value), this.boardSizeSelect); });
-    this.speedRange?.addEventListener("input", () => { const speed = Number(this.speedRange.value); window.clearTimeout(this.speedDebounce); this.speedDebounce = window.setTimeout(() => this.sendCommand("set_speed", speed), 40); });
+    this.speedRange?.addEventListener("pointerdown", () => { this.speedDragging = true; });
+    this.speedRange?.addEventListener("pointerup", () => { this.speedDragging = false; });
+    this.speedRange?.addEventListener("blur", () => { this.speedDragging = false; });
+    this.speedRange?.addEventListener("change", () => { this.speedDragging = false; });
+    this.speedRange?.addEventListener("input", () => {
+      const presetId = coerceSpeedPreset(Number(this.speedRange.value));
+      this.updateSpeedControlUi(getSpeedPreset(presetId));
+      window.clearTimeout(this.speedDebounce);
+      this.speedDebounce = window.setTimeout(() => this.sendCommand("set_speed", presetId), 30);
+    });
     this.runToggle?.addEventListener("click", () => this.sendCommand("toggle_running", undefined, this.runToggle));
     this.aiModeButton?.addEventListener("click", () => { this.sendCommand("set_mode", this.smartContextActive ? "smart" : "ai", this.aiModeButton); });
     
@@ -540,8 +618,159 @@ class SnakeLabApp {
     });
     this.restartBackendButton?.addEventListener("click", () => this.restartBackend());
     this.shutdownBackendButton?.addEventListener("click", () => this.shutdownBackend());
-    this.ppoMultiboardCheckbox?.addEventListener("change", () => {
-      this.sendCommand("set_ppo_multiboard", this.ppoMultiboardCheckbox.checked, this.ppoMultiboardControl);
+    this.weightMenuTrigger?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.toggleWeightPopover();
+    });
+    this.weightPopover?.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+    document.addEventListener("click", (event) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (this.weightPopoverOpen && !(target && this.weightFileControl?.contains(target))) {
+        this.closeWeightPopover();
+      }
+      if (this.smartModelPopoverOpen && !(target && this.smartModelControl?.contains(target))) {
+        this.closeSmartModelPopover();
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (this.weightPopoverOpen) {
+        if (this.weightRenamingFile) {
+          this.cancelWeightRename();
+          return;
+        }
+        this.closeWeightPopover();
+      }
+      if (this.smartModelPopoverOpen) {
+        this.closeSmartModelPopover();
+      }
+    });
+    this.weightCreateMbBtn?.addEventListener("click", () => {
+      this.weightCreateMultiboard = !this.weightCreateMultiboard;
+      this.syncWeightFileControl();
+    });
+    this.weightCreateNewBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "new"; });
+    this.weightCreateCopyBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "copy"; });
+    this.weightNameInput?.addEventListener("input", () => {
+      this.weightNameInput.classList.remove("is-invalid");
+      this.weightNameInput.title = "";
+    });
+    this.weightNameInput?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeWeightPopover();
+      }
+    });
+    this.weightCreateForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const rawName = String(this.weightNameInput?.value ?? "").trim();
+      if (!rawName) {
+        if (this.weightNameInput) { this.weightNameInput.classList.add("is-invalid"); this.weightNameInput.focus(); }
+        return;
+      }
+      const triggerBtn = this.weightCreateSubmitMode === "copy" ? this.weightCreateCopyBtn : this.weightCreateNewBtn;
+      const createPayload = { name: rawName, copy: this.weightCreateSubmitMode === "copy" };
+      if (this.state?.agent_kind === "ppo") createPayload.multiboard = this.weightCreateMultiboard;
+      const res = await this.sendCommand("create_weight_file", createPayload, triggerBtn);
+      if (res?.ok) {
+        if (this.weightNameInput) {
+          this.weightNameInput.value = "";
+          this.weightNameInput.classList.remove("is-invalid");
+          this.weightNameInput.title = "";
+        }
+        this.disarmWeightDeleteConfirm();
+      } else if (this.weightNameInput) {
+        this.weightNameInput.classList.add("is-invalid");
+        this.weightNameInput.title = String(res?.error || "Ошибка создания файла");
+        this.weightNameInput.focus();
+      }
+    });
+    this.weightFileList?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const actionBtn = target.closest("button[data-weight-action]");
+      if (actionBtn) {
+        event.stopPropagation();
+        const action = actionBtn.getAttribute("data-weight-action");
+        if (action === "cancel-rename") {
+          this.cancelWeightRename();
+          return;
+        }
+        const row = actionBtn.closest("[data-weight-file]");
+        const filename = row?.getAttribute("data-weight-file") || "";
+        if (!filename) return;
+        if (action === "toggle-mb") {
+          const files = Array.isArray(this.state?.weights?.files) ? this.state.weights.files : [];
+          const fileEntry = files.find((item) => String(item.name ?? "") === filename);
+          const nextMb = fileEntry ? fileEntry.multiboard === false : !this.state?.ppo_multiboard;
+          this.sendCommand("set_ppo_multiboard", { value: nextMb, file: filename }, actionBtn);
+        } else if (action === "rename") {
+          this.startWeightRename(filename);
+        } else if (action === "clone") {
+          this.cloneWeightRow(filename, actionBtn);
+        } else if (action === "delete") {
+          if (this.weightDeleteConfirmFile !== filename) {
+            this.armWeightDeleteConfirm(filename);
+          } else {
+            this.disarmWeightDeleteConfirm();
+            this.sendCommand("delete_weight_file", filename, actionBtn);
+          }
+        }
+        return;
+      }
+      if (target.closest(".weight-rename-form")) {
+        event.stopPropagation();
+        return;
+      }
+      const row = target.closest(".weight-row[data-weight-file]");
+      const filename = row?.getAttribute("data-weight-file") || "";
+      if (!filename || this.weightRenamingFile === filename) return;
+      this.disarmWeightDeleteConfirm();
+      const activeName = String(this.state?.weights?.active ?? "");
+      if (filename !== activeName) {
+        this.sendCommand("set_weight_file", filename, this.weightMenuTrigger);
+      }
+    });
+    this.weightFileList?.addEventListener("submit", async (event) => {
+      const form = event.target instanceof Element ? event.target.closest(".weight-rename-form") : null;
+      if (!form) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const oldName = form.getAttribute("data-weight-file") || "";
+      const input = form.querySelector(".weight-rename-input");
+      const rawNew = String(input?.value ?? "").trim();
+      if (!oldName || !rawNew) {
+        if (input instanceof HTMLInputElement) {
+          input.classList.add("is-invalid");
+          input.focus();
+        }
+        return;
+      }
+      const submitBtn = form.querySelector('button[type="submit"]');
+      const res = await this.sendCommand(
+        "rename_weight_file",
+        { old_name: oldName, new_name: rawNew },
+        submitBtn instanceof HTMLElement ? submitBtn : this.weightMenuTrigger
+      );
+      if (res?.ok) {
+        this.weightRenamingFile = null;
+        this.weightRenderedRenameFile = null;
+        this.syncWeightFileControl();
+      } else if (input instanceof HTMLInputElement) {
+        input.classList.add("is-invalid");
+        input.title = String(res?.error || "Ошибка переименования");
+        input.focus();
+      }
+    });
+    this.weightFileList?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && this.weightRenamingFile) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelWeightRename();
+      }
     });
     this.deathStepTimeline?.addEventListener("click", (event) => {
       const button = event.target instanceof Element ? event.target.closest("button[data-death-step]") : null;
@@ -614,39 +843,69 @@ class SnakeLabApp {
 
   async sendCommand(type, value = undefined, triggerEl = null) {
     if (triggerEl) triggerEl.classList.add("is-busy");
+    const wasRunning = Boolean(this.state?.running);
+    this.pendingCommands += 1;
+    const myEpoch = ++this.commandEpoch;
+    let followUpRefresh = null;
+    let commandResult = null;
+    if (type === "set_mode" && value === "smart") {
+      this.setDecisionText("Загрузка Zmey-smart...");
+    }
     try {
       const payload = { type };
       if (value !== undefined) payload.value = value;
       const isSmartLoad = type === "set_smart_model" || (type === "set_mode" && value === "smart");
-      const response = await apiJson("/api/command", { method: "POST", body: JSON.stringify(payload), timeoutMs: isSmartLoad ? 15000 : 2500 });
+      const isWeightCmd = (
+        type === "set_weight_file"
+        || type === "create_weight_file"
+        || type === "rename_weight_file"
+        || type === "delete_weight_file"
+      );
+      const response = await apiJson("/api/command", { method: "POST", body: JSON.stringify(payload), timeoutMs: isSmartLoad ? 30000 : (isWeightCmd ? 8000 : 2500) });
+      commandResult = response;
       if (response.busy && type === "toggle_training" && this.state) {
         this.state.training = Boolean(value);
         this.state.mode = "ai";
         if (this.state.training) this.state.running = true;
         this.safeRenderAll();
-        return;
+        return response;
       }
+      if (!response.ok) {
+        if (response.error) this.setDecisionText(String(response.error));
+        return response;
+      }
+      if (myEpoch !== this.commandEpoch) return response;
       const forcePanelRefresh = this.shouldForcePanelRefresh(type);
       if (response.state) {
         this.state = this.isFrameOnlyState(response.state) && this.state ? this.mergeFrameState(response.state, this.state) : this.mergeDeferredState(response.state, this.state);
+        if (this.state?.mode === "smart") this.smartContextActive = true;
+        else if (this.state?.mode === "ai") this.smartContextActive = false;
         applyRuntimeReasonConfig(this.state);
         this.ingestGameFrame(this.state);
         this.pendingControlSync = true;
         this.stateDetailsFresh = false;
         if (forcePanelRefresh) this.forceNextVisualRefresh();
         this.safeRenderAll();
-        if (forcePanelRefresh) window.setTimeout(() => this.refreshState({ forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() }), 80);
-        else if (type === "set_smart_model") window.setTimeout(() => this.refreshState({ forceDetails: true }), 60);
-        else if (type === "set_mode" && value === "smart") window.setTimeout(() => this.refreshState({ forceDetails: true }), 60);
+        const pausedNow = wasRunning && !this.state?.running;
+        if (forcePanelRefresh || pausedNow || (type === "set_speed" && (this.getCurrentSpeedPreset().id <= 3 || !this.state?.running))) {
+          followUpRefresh = { forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() };
+        }
       } else {
-        await this.refreshState({ forceDetails: forcePanelRefresh });
+        followUpRefresh = { forceDetails: forcePanelRefresh, forceNetwork: forcePanelRefresh && this.shouldUseNetworkVisuals() };
       }
     } catch (error) {
       console.error("Snake command error:", error);
-      this.setDecisionText(`Ошибка команды: ${String(error.message || error)}`);
+      const errMsg = String(error.message || error);
+      this.setDecisionText(`Ошибка команды: ${errMsg}`);
+      commandResult = { ok: false, error: errMsg };
     } finally {
+      this.pendingCommands = Math.max(0, this.pendingCommands - 1);
       if (triggerEl) triggerEl.classList.remove("is-busy");
     }
+    if (followUpRefresh && myEpoch === this.commandEpoch) {
+      await this.refreshState(followUpRefresh);
+    }
+    return commandResult;
   }
 
   shouldForcePanelRefresh(type) { return FORCE_PANEL_REFRESH_COMMANDS.has(type); }
@@ -656,7 +915,7 @@ class SnakeLabApp {
     this.lastPanelRenderAt = -Infinity; this.lastSnapshotRenderAt = -Infinity; this.lastChartRenderAt = -Infinity; this.lastNetworkRenderAt = -Infinity;
     this.lastNetworkPayloadAt = 0; this.lastDetailPayloadAt = 0; this.lastRenderedSnapshotKey = ""; this.lastDeathTimelineMarkup = "";
     this.lastGameRenderSignature = ""; this.lastSettledGameSignature = ""; this.lastNetworkRenderSignature = ""; this.lastChartRenderSignature = ""; this.lastSnapshotRenderSignature = "";
-    this.lastGameRenderTime = 0; this.lastRewardRulesMarkup = ""; this.lastDecisionStatsMarkup = ""; this.lastSmartModelMarkup = "";
+    this.lastGameRenderTime = 0; this.lastRewardRulesMarkup = ""; this.lastDecisionStatsMarkup = ""; this.lastSmartModelSignature = ""; this.lastWeightListSignature = "";
     this.pendingHeavyTasks = []; this.pendingHeavyTaskNames.clear();
     this.bgDrawn = false;
     
@@ -670,16 +929,21 @@ class SnakeLabApp {
 
   mergeDeferredState(nextState, previousState) {
     if (!previousState) return nextState;
+    if (nextState.backend_busy) return previousState;
+    if (nextState.boot_id && previousState.boot_id && nextState.boot_id !== previousState.boot_id) {
+      return nextState;
+    }
     const carryDeferredFields = () => {
       DEFERRED_STATE_FIELDS.forEach((key) => { if (!(key in nextState) && key in previousState) nextState[key] = previousState[key]; });
+      if (!("weights" in nextState) && "weights" in previousState) nextState.weights = previousState.weights;
       if (previousState.network && !nextState.network) nextState.network = previousState.network;
     };
-    const stateShapeChanged = previousState.agent_kind !== nextState.agent_kind || previousState.mode !== nextState.mode || previousState.game?.size !== nextState.game?.size;
-    if (stateShapeChanged) { carryDeferredFields(); return nextState; }
     const previousFrameId = Number(previousState.frame_id ?? -1);
     const nextFrameId = Number(nextState.frame_id ?? previousFrameId);
     const staleFrame = Number.isFinite(previousFrameId) && Number.isFinite(nextFrameId) && nextFrameId < previousFrameId;
-    if (nextState.backend_busy || staleFrame) STALE_FRAME_FIELDS.forEach((key) => { if (key in previousState) nextState[key] = previousState[key]; });
+    if (staleFrame) return previousState;
+    const stateShapeChanged = previousState.agent_kind !== nextState.agent_kind || previousState.mode !== nextState.mode || previousState.game?.size !== nextState.game?.size;
+    if (stateShapeChanged) { carryDeferredFields(); return nextState; }
     carryDeferredFields();
     if (nextState.network && previousState.network) {
       const nextConnections = nextState.network.connections ?? {};
@@ -692,6 +956,9 @@ class SnakeLabApp {
 
   mergeFrameState(frameState, previousState) {
     if (!previousState) return frameState;
+    if (frameState.boot_id && previousState.boot_id && frameState.boot_id !== previousState.boot_id) {
+      return frameState;
+    }
     const previousFrameId = Number(previousState.frame_id ?? -1);
     const nextFrameId = Number(frameState.frame_id ?? previousFrameId);
     if (Number.isFinite(previousFrameId) && Number.isFinite(nextFrameId) && nextFrameId < previousFrameId) return previousState;
@@ -701,10 +968,45 @@ class SnakeLabApp {
   }
 
   async restartBackend() {
-    this.restartPendingUntil = Date.now() + 12000;
-    this.setDecisionText(this.buildDecisionText());
-    try { await apiJson("/api/command", { method: "POST", body: JSON.stringify({ type: "restart_server" }), timeoutMs: 2500 }); } catch (error) { console.warn("Backend restart command interrupted:", error); }
-    [1600, 2800, 4200, 6500].forEach((delay) => { window.setTimeout(() => this.refreshState(), delay); });
+    if (this.restartWatchActive) return;
+    const prevBootId = this.backendBootId || String(this.state?.boot_id ?? "");
+    this.restartWatchActive = true;
+    this.restartPendingUntil = Date.now() + 15000;
+    this.disconnectFrameStream();
+    this.stopFramePolling();
+    this.setDecisionText("Backend перезапускается. Состояние сохранено.");
+    try {
+      try {
+        await apiJson("/api/command", { method: "POST", body: JSON.stringify({ type: "restart_server" }), timeoutMs: 2500 });
+      } catch (error) {
+        console.warn("Backend restart command interrupted:", error);
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      while (Date.now() < this.restartPendingUntil) {
+        try {
+          const frame = await apiJson("/api/frame", { timeoutMs: 600 });
+          if (frame && !frame.restart_pending && (!prevBootId || (frame.boot_id && frame.boot_id !== prevBootId))) {
+            this.restartPendingUntil = 0;
+            this.restartWatchActive = false;
+            this.backendBootId = String(frame.boot_id ?? "");
+            this.state = null;
+            this.lastNetworkFrameId = -1;
+            this.isFetching = false;
+            this.forceNextVisualRefresh();
+            this.connectFrameStream();
+            await this.refreshState({ forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() });
+            return;
+          }
+        } catch (_) {
+          // Сервер ещё перезапускается
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+      }
+      if (!this.sseConnected) this.connectFrameStream();
+      this.refreshState({ forceDetails: true, forceNetwork: this.shouldUseNetworkVisuals() });
+    } finally {
+      this.restartWatchActive = false;
+    }
   }
 
   async shutdownBackend() {
@@ -724,26 +1026,54 @@ class SnakeLabApp {
   }
 
   async refreshState(options = {}) {
-    if (this.isFetching) return;
+    if ((this.pendingCommands > 0 || this.restartWatchActive) && !options.forceDetails && !options.forceNetwork) return;
+    if (this.isFetching) {
+      if (options.forceDetails || options.forceNetwork) {
+        this.pendingForceRefresh = {
+          forceDetails: Boolean(this.pendingForceRefresh?.forceDetails || options.forceDetails),
+          forceNetwork: Boolean(this.pendingForceRefresh?.forceNetwork || options.forceNetwork),
+        };
+      }
+      return;
+    }
     if (document.hidden && !options.forceDetails && !options.forceNetwork) return;
     this.isFetching = true;
+    const fetchEpoch = this.commandEpoch;
     try {
       const previousState = this.state;
       const previousNetwork = previousState?.network ?? null;
       const now = performance.now();
       const liveTraining = Boolean(previousState?.training && previousState?.running);
-      const networkPayloadMs = liveTraining ? LIVE_NETWORK_PAYLOAD_MS : NETWORK_PAYLOAD_MS;
-      const detailPayloadMs = liveTraining ? LIVE_DETAIL_PAYLOAD_MS : DETAIL_PAYLOAD_MS;
-      const shouldFetchNetwork = Boolean(options.forceNetwork) || (this.shouldUseNetworkVisuals() && (!previousNetwork || !this.state?.running || now - this.lastNetworkPayloadAt >= networkPayloadMs));
-      const shouldFetchDetails = Boolean(options.forceDetails) || !previousState || !this.state?.running || now - this.lastDetailPayloadAt >= detailPayloadMs;
+      const preset = this.getCurrentSpeedPreset();
+      const networkPayloadMs = liveTraining ? preset.networkTrainMs : preset.networkAiMs;
+      const detailPayloadMs = liveTraining ? preset.detailTrainMs : preset.detailAiMs;
+      const currentFrameId = Number(previousState?.frame_id ?? -1);
+      const samePausedNetwork = Boolean(!this.state?.running && previousNetwork && currentFrameId === this.lastNetworkFrameId);
+      const networkDue = networkPayloadMs === 0
+        ? currentFrameId !== this.lastNetworkFrameId
+        : (now - this.lastNetworkPayloadAt >= networkPayloadMs);
+      const shouldFetchNetwork = Boolean(options.forceNetwork) || (this.shouldUseNetworkVisuals() && (!previousNetwork || (!samePausedNetwork && (!this.state?.running || networkDue))));
+      const shouldFetchDetails = Boolean(options.forceDetails) || !previousState || !this.state?.running || (detailPayloadMs === 0 ? currentFrameId !== this.lastNetworkFrameId : now - this.lastDetailPayloadAt >= detailPayloadMs);
       // При подключённом SSE во время живого обучения кадры и stats уже идут потоком — не делаем пустой /api/state?network=0&details=0
       if (this.sseConnected && liveTraining && !shouldFetchNetwork && !shouldFetchDetails) {
-        this.isFetching = false;
         return;
       }
       const nextState = await apiJson(`/api/state?network=${shouldFetchNetwork ? "1" : "0"}&details=${shouldFetchDetails ? "1" : "0"}`, { timeoutMs: 3500 });
+      if (fetchEpoch !== this.commandEpoch) return;
+      if (nextState.boot_id) {
+        if (this.backendBootId && nextState.boot_id !== this.backendBootId) {
+          this.lastNetworkFrameId = -1;
+          this.restartPendingUntil = 0;
+          this.forceNextVisualRefresh();
+          if (!this.sseConnected) this.connectFrameStream();
+        }
+        this.backendBootId = String(nextState.boot_id);
+      }
       if (!nextState.network && previousNetwork) nextState.network = previousNetwork;
-      else if (nextState.network) this.lastNetworkPayloadAt = now;
+      else if (nextState.network) {
+        this.lastNetworkPayloadAt = now;
+        this.lastNetworkFrameId = Number(nextState.frame_id ?? this.lastNetworkFrameId);
+      }
       if (shouldFetchDetails) this.lastDetailPayloadAt = now;
       this.state = this.mergeDeferredState(nextState, previousState);
       applyRuntimeReasonConfig(this.state);
@@ -752,13 +1082,30 @@ class SnakeLabApp {
       this.stateDetailsFresh = Boolean(shouldFetchDetails && nextState.global_signals);
       if (this.stateDetailsFresh) this.captureStableHeroProfile();
       if (!this.state.restart_pending) this.restartPendingUntil = 0;
+      try {
+        this.safeRenderAll();
+      } catch (renderError) {
+        console.error("Snake render error:", renderError);
+        this.setDecisionText(`Ошибка интерфейса: ${String(renderError.message || renderError)}`);
+      }
     } catch (error) {
-      console.error("Snake state error:", error);
-      if (Date.now() < this.restartPendingUntil) this.setDecisionText("Жду, пока Python backend поднимется заново...");
-      else this.setDecisionText(`Нет связи с Python backend: ${String(error.message || error)}`);
-      this.isFetching = false; return;
+      if (fetchEpoch === this.commandEpoch) {
+        console.error("Snake state error:", error);
+        if (Date.now() < this.restartPendingUntil) this.setDecisionText("Жду, пока Python backend поднимется заново...");
+        else this.setDecisionText(`Нет связи с Python backend: ${String(error.message || error)}`);
+      }
+    } finally {
+      this.isFetching = false;
+      const queuedForce = this.pendingForceRefresh;
+      this.pendingForceRefresh = null;
+      if (queuedForce && !document.hidden) {
+        this.pendingInspectRefresh = false;
+        this.refreshState(queuedForce);
+      } else if (this.pendingInspectRefresh && !document.hidden) {
+        this.pendingInspectRefresh = false;
+        this.refreshState({ forceNetwork: this.shouldUseNetworkVisuals(), forceDetails: true });
+      }
     }
-    try { this.safeRenderAll(); } catch (error) { console.error("Snake render error:", error); this.setDecisionText(`Ошибка интерфейса: ${String(error.message || error)}`); } finally { this.isFetching = false; }
   }
 
   async refreshFrame() {
@@ -775,6 +1122,8 @@ class SnakeLabApp {
   }
 
   handleKeydown(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target && (target.matches("input, textarea, select") || target.isContentEditable)) return;
     if (event.code === "Space") { event.preventDefault(); this.sendCommand("toggle_running"); }
   }
 
@@ -830,7 +1179,7 @@ class SnakeLabApp {
     
     if (this.networkPanelVisible) {
       const snapshot = this.state?.last_death_snapshot;
-      const snapshotKey = snapshot ? `${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
+      const snapshotKey = snapshot ? `${snapshot.source ?? ""}:${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
       if (snapshotKey !== this.lastRenderedSnapshotKey || now - this.lastSnapshotRenderAt >= SNAPSHOT_RENDER_MS) { 
         this.renderLastDeathSnapshot(); 
         this.lastRenderedSnapshotKey = snapshotKey; 
@@ -839,13 +1188,15 @@ class SnakeLabApp {
       
       if (this.showNetwork) {
         const shouldRenderNetworkVisuals = this.shouldUseNetworkVisuals();
-        
-        // Троттлинг отрисовки сети при запущенной симуляции
-        const networkInterval = isRunning ? (this.state?.training ? 900 : 400) : NETWORK_RENDER_MS;
+        const preset = this.getCurrentSpeedPreset();
+        const liveTraining = Boolean(this.state?.training && isRunning);
+        const netMs = liveTraining ? preset.networkTrainMs : preset.networkAiMs;
+
+        // Троттлинг отрисовки сети и графиков зависит от выбранного режима скорости
+        const networkInterval = isRunning ? (netMs === 0 ? 0 : Math.max(120, Math.min(netMs, 900))) : NETWORK_RENDER_MS;
         const shouldRenderNetwork = now - this.lastNetworkRenderAt >= networkInterval;
-        
-        // Троттлинг графиков при запущенной симуляции
-        const chartInterval = isRunning ? 1500 : CHART_RENDER_MS;
+
+        const chartInterval = isRunning ? preset.chartMs : CHART_RENDER_MS;
         const shouldRenderChart = now - this.lastChartRenderAt >= chartInterval;
 
         if (shouldRenderNetworkVisuals && shouldRenderNetwork) {
@@ -861,7 +1212,15 @@ class SnakeLabApp {
   }
 
   safeRenderAll() {
-    const preferredPollMs = this.state?.training ? TRAINING_API_POLL_MS : API_POLL_MS;
+    const preset = this.getCurrentSpeedPreset();
+    let preferredPollMs = API_POLL_MS;
+    if (this.state?.running) {
+      if (this.state?.training) {
+        preferredPollMs = Math.max(250, Math.min(preset.detailTrainMs || 350, preset.networkTrainMs || 350, 1000));
+      } else {
+        preferredPollMs = preset.id === 1 ? 150 : Math.max(120, Math.min(preset.detailAiMs || 150, 400));
+      }
+    }
     this.resetPolling(preferredPollMs);
     if (document.hidden) return;
     if (!this.sseConnected) this.resetFramePolling();
@@ -870,16 +1229,37 @@ class SnakeLabApp {
     this.scheduleRender();
   }
 
+  getCurrentSpeedPreset() {
+    return getSpeedPreset(this.state?.speed ?? this.speedRange?.value ?? DEFAULT_SPEED_PRESET);
+  }
+
+  updateSpeedControlUi(preset = this.getCurrentSpeedPreset()) {
+    this.setText(this.speedPresetLabel, preset.label);
+    if (this.speedControl) {
+      const isTraining = Boolean(this.state?.training);
+      const isPpo = isTraining && this.state?.agent_kind === "ppo" && this.state?.mode !== "smart";
+      const netMs = isTraining ? preset.networkTrainMs : preset.networkAiMs;
+      const netRate = netMs === 0 ? "на каждый ход" : `раз в ${(netMs / 1000).toFixed(netMs % 1000 === 0 ? 0 : 2)} с`;
+      const snakeFps = isPpo ? preset.trainVisualFps : preset.aiFps;
+      const cpuPart = isTraining
+        ? (isPpo ? `Обучение PPO: ${preset.ppoCpuLabel}` : `Обучение DQN: ${preset.dqnBurst} ш/тик`)
+        : "Режим просмотра";
+      this.speedControl.title = `${preset.label} (${preset.id}/5): змейка ${snakeFps} ш/с • ${cpuPart} • граф весов ${netRate}`;
+    }
+  }
+
   updateVisualizationVisibility() {
     this.setHidden(this.networkPanel, false);
     this.setHidden(this.networkGraphCard, !this.showNetwork);
   }
 
   syncControlsFromState() {
-    if (this.state.mode === "smart") this.smartContextActive = true;
-    else if (this.state.mode === "ai") this.smartContextActive = false;
+    if (this.pendingCommands === 0) {
+      if (this.state.mode === "smart") this.smartContextActive = true;
+      else if (this.state.mode === "ai") this.smartContextActive = false;
+    }
     if (this.agentModeSelect) {
-      if (!this.agentModeFocused) {
+      if (!this.agentModeFocused && this.pendingCommands === 0) {
         const nextAgentMode = this.smartContextActive ? "smart" : this.state.agent_kind ?? "dqn";
         if (this.agentModeSelect.value !== nextAgentMode) this.agentModeSelect.value = nextAgentMode;
         const smartOption = this.agentModeSelect.querySelector('option[value="smart"]');
@@ -890,23 +1270,17 @@ class SnakeLabApp {
       }
     }
     this.syncSmartModelSelect();
+    this.syncWeightFileControl();
     if (this.boardSizeSelect) { const nextBoardSize = String(this.state.game.size); if (this.boardSizeSelect.value !== nextBoardSize) this.boardSizeSelect.value = nextBoardSize; }
-    if (this.speedRange) { const nextSpeed = String(this.state.speed); if (this.speedRange.value !== nextSpeed) this.speedRange.value = nextSpeed; }
+    if (this.speedRange && !this.speedDragging) {
+      const nextSpeed = String(coerceSpeedPreset(this.state.speed));
+      if (this.speedRange.value !== nextSpeed) this.speedRange.value = nextSpeed;
+    }
+    this.updateSpeedControlUi();
     const isSmartMode = this.smartContextActive;
-    const isPpoMode = !isSmartMode && this.state.agent_kind === "ppo";
-    this.setHidden(this.ppoMultiboardControl, !isPpoMode);
-    if (this.ppoMultiboardCheckbox && typeof this.state.ppo_multiboard === "boolean") {
-      if (this.ppoMultiboardCheckbox.checked !== this.state.ppo_multiboard) {
-        this.ppoMultiboardCheckbox.checked = this.state.ppo_multiboard;
-      }
-    }
-    if (this.ppoMultiboardControl) {
-      const mbSummary = String(this.state.ppo_multiboard_summary ?? "");
-      this.ppoMultiboardControl.title = this.state.ppo_multiboard && mbSummary
-        ? `Мульти-поле PPO (${mbSummary}): упор на выбранную карту + якоря против забывания`
-        : "Обучать PPO сразу на нескольких размерах карт (улучшает и главную 10×10, и большие поля)";
-    }
     const isEvalRunning = Boolean(this.state.stats?.eval_running);
+    const evalProg = this.state.stats?.eval_progress;
+    const evalPct = Number(evalProg?.progress_pct ?? 0);
     const boardSize = Number(this.state.game?.size ?? 10);
     const evalEps = boardSize <= 20 ? 20 : 10;
     this.setText(this.runToggle, this.state.running ? "⏸ Пауза" : "▶ Старт");
@@ -917,7 +1291,7 @@ class SnakeLabApp {
     if (this.evalGreedyButton) {
       const smartUnavailable = isSmartMode && !this.state.smart_model?.loaded;
       this.evalGreedyButton.disabled = isEvalRunning || smartUnavailable;
-      this.setText(this.evalGreedyButton, isEvalRunning ? "⏳ Тест..." : `Тест (${evalEps})`);
+      this.setText(this.evalGreedyButton, isEvalRunning ? (evalPct > 0 ? `⏳ ${Math.round(evalPct)}%` : "⏳ Тест...") : `Тест (${evalEps})`);
       this.evalGreedyButton.title = smartUnavailable
         ? `Модель Zmey-smart не загружена: ${this.state.smart_model?.error ?? "нет .h5"}`
         : "Честная greedy-оценка текущей сети без влияния на обучение";
@@ -937,16 +1311,43 @@ class SnakeLabApp {
   }
 
   renderEvalResultBar() {
-    if (!this.evalResultBar) return;
     const isRunning = Boolean(this.state?.stats?.eval_running);
+    const prog = this.state?.stats?.eval_progress;
+    const isSmartMode = this.state?.mode === "smart";
+    const smartUnavailable = isSmartMode && !this.state?.smart_model?.loaded;
+    const activeBoard = Number(this.state?.game?.size ?? 10);
+    const evalEps = activeBoard <= 20 ? 20 : 10;
+    if (this.evalGreedyButton) {
+      const pctBtn = Number(prog?.progress_pct ?? 0);
+      this.evalGreedyButton.disabled = isRunning || smartUnavailable;
+      this.setText(
+        this.evalGreedyButton,
+        isRunning ? (pctBtn > 0 ? `⏳ ${Math.round(pctBtn)}%` : "⏳ Тест...") : `Тест (${evalEps})`
+      );
+    }
+    if (!this.evalResultBar) return;
     const res = this.state?.stats?.last_eval_result;
     if (isRunning) {
       this.setHidden(this.evalResultBar, false);
-      this.setHtml(this.evalResultBar, "Выполняется честный greedy-тест...");
+      const bs = Number(prog?.board_size ?? activeBoard);
+      const done = Number(prog?.completed_episodes ?? 0);
+      const total = Math.max(1, Number(prog?.total_episodes ?? (bs <= 20 ? 20 : 10)));
+      const wins = Number(prog?.victories ?? 0);
+      const curScore = Number(prog?.current_score ?? 0);
+      const maxV = Number(prog?.victory_score ?? (bs * bs - 3));
+      const pct = Math.max(0, Math.min(100, Number(prog?.progress_pct ?? 0)));
+      const elapsed = Number(prog?.elapsed_s ?? 0).toFixed(1);
+      const batched = Boolean(prog?.batched);
+      const scoreText = batched ? `~${curScore}/${maxV}` : `${curScore}/${maxV}`;
+      const winsHint = done > 0 ? ` • побед ${wins}` : "";
+      this.evalResultBar.title = `Тест ${bs}×${bs}: ${Math.round(pct)}% • игр ${done}/${total}${winsHint} • счёт ${scoreText} • ${elapsed}с`;
+      this.setHtml(
+        this.evalResultBar,
+        `<div class="eval-bar-row"><span class="eval-bar-main">Тест ${bs}×${bs} • <strong>${Math.round(pct)}%</strong> (${done}/${total})</span><span class="eval-bar-meta">${scoreText} • ${elapsed}с</span></div><div class="eval-progress-track"><div class="eval-progress-fill" style="width:${pct.toFixed(1)}%"></div></div>`
+      );
       return;
     }
-    const activeKind = this.state?.mode === "smart" ? "smart" : String(this.state?.agent_kind ?? "");
-    const activeBoard = Number(this.state?.game?.size ?? 10);
+    const activeKind = isSmartMode ? "smart" : String(this.state?.agent_kind ?? "");
     if (
       !res
       || typeof res !== "object"
@@ -963,29 +1364,316 @@ class SnakeLabApp {
     const avgScore = Number(res.avg_score ?? 0).toFixed(1);
     const maxV = Number(res.victory_score ?? (bs * bs - 3));
     const fillPct = Number(res.avg_fill_pct ?? 0).toFixed(1);
+    const elapsedDone = res.elapsed_s !== undefined ? `${Number(res.elapsed_s).toFixed(1)}с` : "";
     const pureTag = res.pure_policy ? " • pure" : "";
+    this.evalResultBar.title = `Тест ${bs}×${bs} (${eps} игр${pureTag}): ${winPct}% побед • ср. ${avgScore}/${maxV} (${fillPct}%)${elapsedDone ? ` • ${elapsedDone}` : ""}`;
     this.setHtml(
       this.evalResultBar,
-      `Тест ${bs}×${bs} (${eps} игр${pureTag}): <strong>${winPct}% побед</strong> • ср. ${avgScore}/${maxV} (${fillPct}%)`
+      `<div class="eval-bar-row"><span class="eval-bar-main">Тест ${bs}×${bs} (${eps}): <strong>${winPct}%</strong></span><span class="eval-bar-meta">${avgScore}/${maxV} (${fillPct}%)</span></div>`
     );
+  }
+
+  formatWeightFileCount(count) {
+    const n = Math.abs(Number(count) || 0);
+    const mod100 = n % 100;
+    const mod10 = n % 10;
+    if (mod100 >= 11 && mod100 <= 14) return `${n} файлов`;
+    if (mod10 === 1) return `${n} файл`;
+    if (mod10 >= 2 && mod10 <= 4) return `${n} файла`;
+    return `${n} файлов`;
+  }
+
+  toggleWeightPopover(forceState = null) {
+    const nextOpen = forceState === null ? !this.weightPopoverOpen : Boolean(forceState);
+    this.weightPopoverOpen = nextOpen;
+    if (!nextOpen) {
+      this.weightRenamingFile = null;
+      this.weightRenderedRenameFile = null;
+      this.disarmWeightDeleteConfirm();
+    }
+    this.syncWeightFileControl();
+  }
+
+  closeWeightPopover() {
+    if (!this.weightPopoverOpen) return;
+    this.toggleWeightPopover(false);
+  }
+
+  startWeightRename(filename) {
+    this.disarmWeightDeleteConfirm();
+    this.weightRenamingFile = filename;
+    this.weightRenderedRenameFile = null;
+    this.syncWeightFileControl();
+    const input = this.weightFileList?.querySelector(".weight-rename-input");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  cancelWeightRename() {
+    this.weightRenamingFile = null;
+    this.weightRenderedRenameFile = null;
+    this.syncWeightFileControl();
+  }
+
+  async cloneWeightRow(filename, triggerControl) {
+    this.disarmWeightDeleteConfirm();
+    this.weightRenamingFile = null;
+    this.weightRenderedRenameFile = null;
+    const files = Array.isArray(this.state?.weights?.files) ? this.state.weights.files : [];
+    const src = files.find((item) => String(item.name ?? "") === filename);
+    const baseLabel = src?.is_default ? "copy" : `${String(src?.label || "weights")}_copy`;
+    const usedNames = new Set(files.map((item) => String(item.name ?? "").toLowerCase()));
+    const agentKind = this.state?.agent_kind === "dqn" ? "dqn" : "ppo";
+    let slug = baseLabel;
+    let index = 2;
+    while (usedNames.has(`snake_${agentKind}_${slug}.pt`.toLowerCase())) {
+      slug = `${baseLabel}_${index++}`;
+    }
+    const res = await this.sendCommand(
+      "create_weight_file",
+      { name: slug, copy: true, source: filename },
+      triggerControl
+    );
+    if (res?.ok) {
+      const createdActive = String(this.state?.weights?.active ?? "");
+      if (createdActive && createdActive !== filename) {
+        this.startWeightRename(createdActive);
+      }
+    }
+  }
+
+  armWeightDeleteConfirm(filename) {
+    if (this.weightDeleteConfirmTimer) {
+      window.clearTimeout(this.weightDeleteConfirmTimer);
+      this.weightDeleteConfirmTimer = null;
+    }
+    this.weightDeleteConfirmFile = filename;
+    this.syncWeightFileControl();
+    this.weightDeleteConfirmTimer = window.setTimeout(() => this.disarmWeightDeleteConfirm(), 3500);
+  }
+
+  disarmWeightDeleteConfirm() {
+    if (this.weightDeleteConfirmTimer) {
+      window.clearTimeout(this.weightDeleteConfirmTimer);
+      this.weightDeleteConfirmTimer = null;
+    }
+    if (this.weightDeleteConfirmFile !== null) {
+      this.weightDeleteConfirmFile = null;
+      this.syncWeightFileControl();
+    }
+  }
+
+  syncWeightFileControl() {
+    const isSmartMode = this.state?.mode === "smart" || this.agentModeSelect?.value === "smart";
+    this.setHidden(this.weightHeaderDivider, false);
+    this.setHidden(this.weightFileControl, isSmartMode);
+    if (isSmartMode) {
+      if (this.weightPopoverOpen) {
+        this.weightPopoverOpen = false;
+        this.weightRenamingFile = null;
+        this.weightRenderedRenameFile = null;
+      }
+      this.disarmWeightDeleteConfirm();
+      this.setHidden(this.weightPopover, true);
+      this.toggleClass(this.weightMenuTrigger, "is-open", false);
+      return;
+    }
+
+    const weights = this.state?.weights;
+    const files = Array.isArray(weights?.files) ? weights.files : [];
+    const activeName = String(weights?.active ?? "");
+    const activeLabel = String(weights?.label ?? "Базовые");
+    const isPpoMode = this.state?.agent_kind === "ppo";
+    const activeEntry = files.find((item) => String(item.name ?? "") === activeName);
+    const activeMultiboard = Boolean(
+      isPpoMode && (activeEntry ? activeEntry.multiboard !== false : this.state?.ppo_multiboard !== false)
+    );
+
+    this.setText(this.weightActiveLabel, activeLabel);
+    this.setHidden(this.weightMultiboardTag, !activeMultiboard);
+    if (this.weightMenuTrigger) {
+      this.weightMenuTrigger.title = activeName ? `Веса: ${activeName}` : "Управление файлами весов";
+      this.weightMenuTrigger.setAttribute("aria-expanded", this.weightPopoverOpen ? "true" : "false");
+    }
+    this.toggleClass(this.weightMenuTrigger, "is-open", this.weightPopoverOpen);
+    this.setHidden(this.weightPopover, !this.weightPopoverOpen);
+    if (!this.weightPopoverOpen) return;
+
+    this.setText(this.weightPopoverTitle, `Файлы весов (${isPpoMode ? "PPO" : "DQN"})`);
+    this.setText(this.weightFileCount, this.formatWeightFileCount(files.length));
+    if (this.weightCreateMbBtn) {
+      this.setHidden(this.weightCreateMbBtn, !isPpoMode);
+      this.setText(this.weightCreateMbBtn, this.weightCreateMultiboard ? "Мульти" : "1 карта");
+      this.toggleClass(this.weightCreateMbBtn, "is-mb", this.weightCreateMultiboard);
+      this.weightCreateMbBtn.title = this.weightCreateMultiboard
+        ? "Новый файл будет создан в режиме Мульти-поле (нажмите, чтобы выбрать 1 карту)"
+        : "Новый файл будет создан в режиме 1 карты (нажмите, чтобы выбрать Мульти-поле)";
+    }
+
+    const editingActive = Boolean(
+      this.weightRenamingFile
+      && this.weightRenderedRenameFile === this.weightRenamingFile
+      && this.weightFileList?.contains(document.activeElement)
+    );
+    if (editingActive || !this.weightFileList) return;
+
+    const signature = JSON.stringify({
+      activeName,
+      isPpoMode,
+      renaming: this.weightRenamingFile,
+      confirmDelete: this.weightDeleteConfirmFile,
+      files: files.map((file) => [
+        file.name,
+        file.label,
+        Boolean(file.is_default),
+        Boolean(file.multiboard),
+        Number(file.episodes || 0),
+      ]),
+    });
+    if (signature === this.lastWeightListSignature) return;
+    this.lastWeightListSignature = signature;
+    this.weightRenderedRenameFile = this.weightRenamingFile;
+
+    this.weightFileList.innerHTML = files.map((file) => {
+      const name = String(file.name ?? "");
+      const label = String(file.label ?? name);
+      const isDefault = Boolean(file.is_default);
+      const isActive = name === activeName;
+      const isEditing = this.weightRenamingFile === name && !isDefault;
+      const isConfirmDel = this.weightDeleteConfirmFile === name && !isDefault;
+      const episodes = Number(file.episodes || 0);
+
+      if (isEditing) {
+        return `
+          <form class="weight-rename-form" data-weight-file="${escapeText(name)}">
+            <input class="weight-rename-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(label)}" />
+            <button type="submit" class="weight-btn-good" title="Сохранить">OK</button>
+            <button type="button" class="weight-icon-btn" data-weight-action="cancel-rename" title="Отмена">✕</button>
+          </form>
+        `;
+      }
+
+      const isMb = file.multiboard !== false;
+      const mbTitle = isMb
+        ? "Мульти-поле включено (нажмите, чтобы переключить на 1 карту)"
+        : "Обучение на 1 карте (нажмите, чтобы включить Мульти-поле)";
+      const mbBadge = isPpoMode
+        ? `<button type="button" class="weight-row-badge is-toggle${isMb ? " is-mb" : ""}" data-weight-action="toggle-mb" title="${mbTitle}">${isMb ? "Мульти" : "1 карта"}</button>`
+        : "";
+      const epMeta = episodes > 0 ? `<span class="weight-row-ep">${episodes} эп.</span>` : "";
+      const renameControl = isDefault
+        ? `<span class="weight-lock-icon" title="Базовый файл нельзя переименовать или удалить">🔒</span>`
+        : `<button type="button" class="weight-icon-btn" data-weight-action="rename" title="Переименовать">✎</button>`;
+      const deleteControl = isDefault
+        ? ""
+        : `<button type="button" class="weight-icon-btn is-delete${isConfirmDel ? " is-confirm" : ""}" data-weight-action="delete" title="Удалить файл весов">${isConfirmDel ? "Удалить?" : "✕"}</button>`;
+
+      return `
+        <div class="weight-row${isActive ? " is-active" : ""}" data-weight-file="${escapeText(name)}">
+          <div class="weight-row-main">
+            <div class="weight-row-top">
+              <span class="weight-row-check${isActive ? "" : " is-off"}">✓</span>
+              <span class="weight-row-name">${escapeText(label)}</span>
+              ${mbBadge}
+            </div>
+            <div class="weight-row-sub">
+              <span class="weight-row-filename">${escapeText(name)}</span>
+              ${epMeta}
+            </div>
+          </div>
+          <div class="weight-row-actions">
+            ${renameControl}
+            <button type="button" class="weight-icon-btn" data-weight-action="clone" title="Создать копию">⧉</button>
+            ${deleteControl}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  toggleSmartModelPopover(forceState = null) {
+    const nextOpen = forceState === null ? !this.smartModelPopoverOpen : Boolean(forceState);
+    this.smartModelPopoverOpen = nextOpen;
+    this.syncSmartModelSelect();
+  }
+
+  closeSmartModelPopover() {
+    if (!this.smartModelPopoverOpen) return;
+    this.toggleSmartModelPopover(false);
   }
 
   syncSmartModelSelect() {
     const isSmartMode = this.state?.mode === "smart" || this.agentModeSelect?.value === "smart";
     this.setHidden(this.smartModelControl, !isSmartMode);
-    if (!this.smartModelSelect || this.smartModelFocused) return;
+    if (!isSmartMode) {
+      if (this.smartModelPopoverOpen) this.smartModelPopoverOpen = false;
+      this.setHidden(this.smartModelPopover, true);
+      this.toggleClass(this.smartModelTrigger, "is-open", false);
+      return;
+    }
+
     const models = Array.isArray(this.state?.smart_model?.models) ? this.state.smart_model.models : [];
-    const activeName = this.state?.smart_model?.name ?? "";
-    const markup = models.length ? models.map((model) => {
+    const activeName = String(this.state?.smart_model?.name ?? "");
+    const activeModel = models.find((model) => String(model.name ?? "") === activeName);
+    const triggerLabel = activeModel ? String(activeModel.name || activeModel.label || activeName) : (activeName || "Нет .h5");
+
+    this.setText(this.smartModelActiveLabel, triggerLabel);
+    if (this.smartModelTrigger) {
+      this.smartModelTrigger.disabled = !models.length;
+      this.smartModelTrigger.title = this.state?.smart_model?.error || activeName || "Файлы .h5 из .runtime";
+      this.smartModelTrigger.setAttribute("aria-expanded", this.smartModelPopoverOpen ? "true" : "false");
+    }
+    this.toggleClass(this.smartModelTrigger, "is-open", this.smartModelPopoverOpen);
+    this.setHidden(this.smartModelPopover, !this.smartModelPopoverOpen);
+    if (!this.smartModelPopoverOpen) return;
+
+    this.setText(this.smartModelCount, this.formatWeightFileCount(models.length));
+    if (!this.smartModelList) return;
+
+    const signature = JSON.stringify({
+      activeName,
+      models: models.map((model) => [
+        model.name,
+        model.label,
+        model.epoch ?? null,
+        Number(model.size || 0),
+        Boolean(model.active),
+      ]),
+    });
+    if (signature === this.lastSmartModelSignature) return;
+    this.lastSmartModelSignature = signature;
+
+    if (!models.length) {
+      this.smartModelList.innerHTML = `<div class="weight-empty-row">Файлы .h5 в .runtime не найдены</div>`;
+      return;
+    }
+
+    this.smartModelList.innerHTML = models.map((model) => {
       const name = String(model.name ?? "");
-      const label = name || String(model.label ?? model.epoch ?? "");
-      const selected = name === activeName ? " selected" : "";
-      return `<option value="${escapeText(name)}" title="${escapeText(name)}"${selected}>${escapeText(label)}</option>`;
-    }).join("") : '<option value="">Нет .h5</option>';
-    if (this.lastSmartModelMarkup !== markup) { this.lastSmartModelMarkup = markup; this.smartModelSelect.innerHTML = markup; }
-    this.smartModelSelect.disabled = !models.length;
-    if (activeName && this.smartModelSelect.value !== activeName) this.smartModelSelect.value = activeName;
-    this.smartModelSelect.title = this.state?.smart_model?.error || activeName || "Файлы .h5 из .runtime";
+      const label = String(model.name || model.label || model.epoch || "");
+      const isActive = Boolean(activeName ? name === activeName : model.active);
+      const sizeBytes = Number(model.size || 0);
+      const sizeBadge = sizeBytes > 0
+        ? `<span class="weight-row-badge">${escapeText((sizeBytes / (1024 * 1024)).toFixed(1))} МБ</span>`
+        : "";
+      const epochText = model.epoch !== null && model.epoch !== undefined ? `epoch ${model.epoch}` : "Zmey-smart .h5";
+      return `
+        <div class="weight-row${isActive ? " is-active" : ""}" data-smart-model="${escapeText(name)}">
+          <div class="weight-row-main">
+            <div class="weight-row-top">
+              <span class="weight-row-check${isActive ? "" : " is-off"}">✓</span>
+              <span class="weight-row-name">${escapeText(label)}</span>
+              ${sizeBadge}
+            </div>
+            <div class="weight-row-sub">
+              <span class="weight-row-filename">${escapeText(epochText)}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
   }
 
   captureStableHeroProfile() {
@@ -1122,29 +1810,56 @@ class SnakeLabApp {
     return recentSteps.length ? recentSteps : snapshot ? [snapshot] : [];
   }
 
-  renderDeathRiskTable(selectedStep) {
+  renderDeathRiskTable(selectedStep, snapshot = null) {
     if (!this.deathRiskTable) return;
     const risks = selectedStep?.move_risks ?? null;
     if (!risks) { this.setHtml(this.deathRiskTable, ""); return; }
-    
-    const percent = (value) => {
-      const num = Number(value ?? 0);
-      return `${Math.round(num * 100)}%`;
+
+    const rawScores = Array.isArray(selectedStep?.action_scores) ? selectedStep.action_scores : null;
+    const scoreNums = rawScores && rawScores.length === 3 ? rawScores.map((v) => Number(v)) : null;
+    const isProbScores = Boolean(
+      scoreNums
+      && (
+        snapshot?.agent_kind === "ppo"
+        || (scoreNums.every((v) => Number.isFinite(v) && v >= 0 && v <= 1) && Math.abs(scoreNums.reduce((a, b) => a + b, 0) - 1) <= 0.08)
+      )
+    );
+
+    const formatScore = (actionIndex) => {
+      if (!scoreNums) return '<span class="risk-ok">—</span>';
+      const val = scoreNums[actionIndex];
+      if (!Number.isFinite(val)) return '<span class="risk-ok">—</span>';
+      return isProbScores ? `${Math.round(val * 100)}%` : val.toFixed(2);
     };
-    
+
     const getRiskValues = (dirKey) => {
       const raw = risks?.[dirKey];
       if (raw && typeof raw === "object") {
+        const dangerNum = Number(raw.danger ?? 0);
+        const tailNum = Number(raw.tail_blocked ?? 0);
+        const tightNum = Number(raw.space_tight ?? 0);
+        const areaRaw = raw.area_ratio;
+        const hasArea = areaRaw !== undefined && areaRaw !== null && Number.isFinite(Number(areaRaw));
+        let areaHtml = '<span class="risk-ok">—</span>';
+        if (hasArea) {
+          const areaPct = dangerNum >= 0.5 ? 0 : Math.round(Number(areaRaw) * 100);
+          if (dangerNum >= 0.5) areaHtml = `<span class="risk-bad">${areaPct}%</span>`;
+          else if (tightNum >= 0.5) areaHtml = `<span class="risk-warn">${areaPct}%</span>`;
+          else areaHtml = `${areaPct}%`;
+        } else if (tightNum >= 0.5) {
+          areaHtml = '<span class="risk-warn">Тесно</span>';
+        }
         return {
-          danger: percent(raw.danger),
-          tail_blocked: percent(raw.tail_blocked),
-          space_tight: percent(raw.space_tight)
+          dangerHtml: dangerNum >= 0.5 ? '<span class="risk-bad">💀</span>' : '<span class="risk-ok">—</span>',
+          tailHtml: tailNum >= 0.5 ? '<span class="risk-warn">⛔</span>' : '<span class="risk-ok">—</span>',
+          areaHtml,
         };
       }
+      const dangerNum = Number(raw ?? 0);
       return {
-        danger: percent(raw),
-        tail_blocked: "-",
-        space_tight: "-"
+        dangerHtml: dangerNum >= 0.5 ? '<span class="risk-bad">💀</span>' : '<span class="risk-ok">—</span>',
+        tailHtml: '<span class="risk-ok">—</span>',
+        areaHtml: '<span class="risk-ok">—</span>',
       };
     };
 
@@ -1155,7 +1870,7 @@ class SnakeLabApp {
     ].map(({ action, key }) => {
       const arrow = this.arrowForAction(action);
       const vals = getRiskValues(key);
-      
+
       const isRandom = selectedStep && selectedStep.action_random === true;
       const isChosenAction = selectedStep && Number.isInteger(selectedStep.action) && action === Number(selectedStep.action);
       const isGreedyAction = selectedStep && Number.isInteger(selectedStep.greedy_action) && action === Number(selectedStep.greedy_action);
@@ -1181,16 +1896,17 @@ class SnakeLabApp {
       return [
         `<tr${rowClass}>`,
         `<td>${label}</td>`,
-        `<td>${vals.danger}</td>`,
-        `<td>${vals.tail_blocked}</td>`,
-        `<td>${vals.space_tight}</td>`,
+        `<td>${formatScore(action)}</td>`,
+        `<td>${vals.dangerHtml}</td>`,
+        `<td>${vals.tailHtml}</td>`,
+        `<td>${vals.areaHtml}</td>`,
         "</tr>"
       ].join("");
     }).join("");
-    
+
     this.setHtml(
       this.deathRiskTable,
-      `<table class="death-risk-table"><thead><tr><th>выбор</th><th>СТЕНА</th><th>ХВОСТ</th><th>ТЕСНО</th></tr></thead><tbody>${rows}</tbody></table>`
+      `<table class="death-risk-table"><thead><tr><th>ход</th><th>сеть</th><th>блок</th><th>хвост</th><th>поле</th></tr></thead><tbody>${rows}</tbody></table>`
     );
   }
 
@@ -1273,42 +1989,46 @@ class SnakeLabApp {
 
     const snapshot = this.state?.last_death_snapshot;
     const dim = this.canvasDimensions.get(this.deathSnapshotCanvas) || { width: this.deathSnapshotCanvas.width, height: this.deathSnapshotCanvas.height };
-    const snapshotKey = snapshot ? `${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
+    const snapshotKey = snapshot ? `${snapshot.source ?? ""}:${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
     const renderSignature = [dim.width, dim.height, snapshotKey, this.selectedDeathStepIndex].join("|");
 
     if (!dim.dirty && renderSignature === this.lastSnapshotRenderSignature) return;
     this.lastSnapshotRenderSignature = renderSignature;
 
-    const ctx = this.deathSnapshotCtx;
-    const { width, height } = this.resizeCanvas(this.deathSnapshotCanvas, ctx);
-
     if (snapshotKey !== this.lastDeathSnapshotKey) { this.lastDeathSnapshotKey = snapshotKey; this.selectedDeathStepIndex = -1; }
-    const { selectedStep, selectedIndex } = this.getSelectedDeathStep(snapshot);
-    this.renderDeathStepTimeline(snapshot);
-    this.renderDeathRiskTable(selectedStep);
-    const outcomeReason = selectedStep?.outcome_reason ?? selectedStep?.reason ?? snapshot?.reason;
-    ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = "#0c1924";
-    ctx.fillRect(0, 0, width, height);
+    const { steps, selectedStep, selectedIndex } = this.getSelectedDeathStep(snapshot);
+    const ctx = this.deathSnapshotCtx;
     if (!selectedStep || !Array.isArray(selectedStep.snake) || !selectedStep.food) {
+      this.setHidden(this.deathEmptyState, false);
+      this.setHidden(this.deathSnapshotCanvas, true);
+      this.renderDeathStepTimeline(null);
       this.renderDeathRiskTable(null);
       this.setHidden(this.deathChoiceMeta, true);
       this.setText(this.deathChoiceMeta, "");
-      ctx.fillStyle = "#edf6f9";
-      ctx.textAlign = "center";
-      ctx.font = "600 18px Aptos, Trebuchet MS, sans-serif";
-      ctx.fillText("Снимок пока недоступен", width / 2, height / 2 - 8);
-      ctx.fillStyle = "rgba(180,199,207,0.82)";
-      ctx.font = "500 14px Aptos, Trebuchet MS, sans-serif";
-      drawCanvasLines(ctx, ["После первого эпизода", "здесь появится карта."], width / 2, height / 2 + 18, 18);
-      ctx.textAlign = "start";
-      this.setText(this.deathSnapshotMeta, "");
+      this.setHtml(this.deathHeaderBadges, "");
+      this.setHtml(this.deathSnapshotMeta, "");
       return;
     }
+
+    this.setHidden(this.deathEmptyState, true);
+    this.setHidden(this.deathSnapshotCanvas, false);
+    const curDim = this.canvasDimensions.get(this.deathSnapshotCanvas);
+    if (!curDim || curDim.width <= 2 || curDim.height <= 2) {
+      const cw = Math.round(this.deathSnapshotCanvas.clientWidth || 260);
+      const ch = Math.round(this.deathSnapshotCanvas.clientHeight || cw || 260);
+      if (cw > 2 && ch > 2) this.canvasDimensions.set(this.deathSnapshotCanvas, { width: cw, height: ch, dirty: true });
+    }
+    const { width, height } = this.resizeCanvas(this.deathSnapshotCanvas, ctx);
+    this.renderDeathStepTimeline(snapshot);
+    this.renderDeathRiskTable(selectedStep, snapshot);
+    const stepReason = selectedStep?.outcome_reason ?? selectedStep?.reason ?? snapshot?.reason;
+    const finalReason = snapshot?.reason ?? stepReason;
+    ctx.clearRect(0, 0, width, height);
     const size = Number(selectedStep.size ?? 0) || 1;
     const { boardX, boardY, boardSize, cell, snake, head } = SnakeRenderers.drawSnakeScene(ctx, width, height, { size, snake: selectedStep.snake ?? [], food: selectedStep.food, eatenFoodTrail: selectedStep.eaten_food_trail ?? [] }, { variant: "death", headOptions: { direction: selectedStep.direction } });
     const plannedTarget = selectedStep.planned_target;
     const hasPlannedTarget = plannedTarget && Number.isFinite(plannedTarget.x) && Number.isFinite(plannedTarget.y);
+    const isLastStep = selectedIndex === steps.length - 1;
     if (head && hasPlannedTarget) {
       const startX = boardX + head.x * cell + cell / 2;
       const startY = boardY + head.y * cell + cell / 2;
@@ -1321,9 +2041,17 @@ class SnakeLabApp {
       else if (plannedTarget.y >= size) endY = boardY + boardSize - edgeInset;
       const angle = Math.atan2(endY - startY, endX - startX);
       const headLength = Math.max(7, cell * 0.24);
+      let arrowColor = "rgba(168, 218, 240, 0.85)";
+      if (isLastStep) {
+        if (stepReason === "victory") arrowColor = "rgba(92, 214, 173, 0.95)";
+        else if (stepReason === "starvation") arrowColor = "rgba(255, 179, 71, 0.95)";
+        else arrowColor = "rgba(255, 104, 124, 0.95)";
+      } else if (stepReason === "apple") {
+        arrowColor = "rgba(92, 214, 173, 0.9)";
+      }
       ctx.save();
-      ctx.strokeStyle = "rgba(255, 104, 124, 0.95)";
-      ctx.fillStyle = "rgba(255, 104, 124, 0.95)";
+      ctx.strokeStyle = arrowColor;
+      ctx.fillStyle = arrowColor;
       ctx.lineWidth = Math.max(2, cell * 0.08);
       ctx.lineCap = "round";
       ctx.beginPath(); ctx.moveTo(startX, startY); ctx.lineTo(endX, endY); ctx.stroke();
@@ -1333,11 +2061,22 @@ class SnakeLabApp {
     this.setText(this.deathChoiceMeta, "");
     this.setHidden(this.deathChoiceMeta, true);
 
-    const statsLines = [
-      `Итог: ${formatReason(outcomeReason)}`,
-      `Счет: ${selectedStep.score ?? 0} • Шагов: ${selectedStep.step_count ?? 0} • Длина: ${snake.length}`
-    ];
-    this.setText(this.deathSnapshotMeta, statsLines.join("\n"));
+    const outcomeMeta = this.outcomeVisualMeta(finalReason);
+    const maxScore = Number(snapshot?.max_score ?? Math.max(1, size * size - 3));
+    const finalScore = Number(snapshot?.score ?? selectedStep.score ?? 0);
+    const stepNum = escapeText(selectedStep.step_count ?? 0);
+    const stepTag = isLastStep
+      ? `Шаг ${stepNum}`
+      : `Шаг ${stepNum} · ${escapeText(formatReason(stepReason))}`;
+
+    this.setHtml(
+      this.deathHeaderBadges,
+      [
+        `<span class="death-step-tag">${stepTag}</span>`,
+        `<span class="death-outcome-pill" style="--pill-color:${outcomeMeta.color}">${escapeText(outcomeMeta.label)} · ${finalScore}/${maxScore}</span>`,
+      ].join("")
+    );
+    this.setHtml(this.deathSnapshotMeta, "");
   }
 
   renderRewardRules() {
@@ -1432,11 +2171,11 @@ class SnakeLabApp {
       if (this.auxMetricStat) this.auxMetricStat.title = "Доля случайных ходов (exploration) DQN";
     }
     const ppoMapSize = Number(this.state?.ppo_map_size ?? this.state?.network?.ego_map?.[0]?.length ?? 11);
-    this.setText(this.chartMetricLabel, isSmart ? "Счет" : "Loss");
+    this.setText(this.chartMetricLabel, isSmart ? "Средний" : "Loss");
     this.setText(
       this.chartMetricDescription,
       isSmart
-        ? "История Zmey-smart по выбранной модели: счет, награда и средний счет за последние эпизоды."
+        ? "Скользящий средний счет по последним эпизодам выбранной модели Zmey-smart."
         : isPpo
           ? `Суммарный Loss (policy + value - entropy) при обновлении PPO с эгоцентричной картой ${ppoMapSize}×${ppoMapSize}.`
           : "Ошибка DQN при обновлении Q-сети: чем ниже значение, тем стабильнее прогнозы."
@@ -1454,9 +2193,12 @@ class SnakeLabApp {
     const size = game.size;
 
     const dim = this.canvasDimensions.get(this.gameCanvas) || { width: this.gameCanvas.width, height: this.gameCanvas.height };
-    const canInterp = Boolean(this.state.running && this.canInterpolateSnake(this.prevGameSnapshot, game));
+    const preset = this.getCurrentSpeedPreset();
+    const interpMode = this.state.training ? preset.trainInterp : preset.aiInterp;
+    const canInterp = interpMode !== "off" && Boolean(this.state.running && this.canInterpolateSnake(this.prevGameSnapshot, game));
     const stepMs = Math.max(16, this.gameStepDurationMs || 125);
-    const t = canInterp ? clamp((now - this.gameTransitionStart) / stepMs, 0, 1) : 1;
+    const animMs = interpMode === "snappy" ? Math.min(130, stepMs) : stepMs;
+    const t = canInterp ? clamp((now - this.gameTransitionStart) / animMs, 0, 1) : 1;
 
     const frameId = this.state.frame_id ?? `${game.score}:${game.step_count}:${game.direction}`;
     const settledSignature = [dim.width, dim.height, size, frameId, game.step_count, game.score, this.state.training ? 1 : 0].join("|");

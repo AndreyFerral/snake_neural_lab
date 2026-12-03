@@ -14,25 +14,75 @@
         <div class="hero-main">
           <h1>Змейка с обучением нейросети</h1>
           <div class="hero-actions">
-            <button id="restartBackend">Перезапуск backend</button>
-            <button id="shutdownBackend" class="danger">Выход</button>
-            <label class="switch-container" id="ppoMultiboardControl" hidden>
-              <span class="switch-label">Мульти-поле</span>
-              <input type="checkbox" id="ppoMultiboard" checked />
-              <span class="switch-slider"></span>
-            </label>
-            <label class="smart-model-control" id="smartModelControl" hidden>
-              Модель
-              <select id="smartModel">
-                <option value="">Нет .h5</option>
-              </select>
-            </label>
+            <button id="restartBackend" class="hero-action-btn" title="Перезапуск backend"><span aria-hidden="true">↻</span><span>Перезапуск</span></button>
+            <button id="shutdownBackend" class="hero-action-btn danger" title="Выключить backend"><span aria-hidden="true">⏻</span><span>Выход</span></button>
+            <span class="hero-divider" id="weightHeaderDivider"></span>
+            <div class="weight-popover-wrap" id="weightFileControl" hidden>
+              <button
+                id="weightMenuTrigger"
+                type="button"
+                class="weight-trigger"
+                aria-haspopup="true"
+                aria-expanded="false"
+                title="Управление файлами весов"
+              >
+                <span class="weight-file-label">Веса</span>
+                <span class="weight-trigger-name" id="weightActiveLabel">Базовые</span>
+                <span class="weight-mb-tag" id="weightMultiboardTag" hidden>Мульти</span>
+                <span class="weight-trigger-caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="weightPopover" class="weight-popover" hidden>
+                <div class="weight-popover-head">
+                  <div class="weight-popover-head-main">
+                    <span class="weight-popover-title" id="weightPopoverTitle">Файлы весов (PPO)</span>
+                    <span class="weight-popover-count" id="weightFileCount">1 файл</span>
+                  </div>
+                </div>
+                <div id="weightFileList" class="weight-file-list"></div>
+                <form id="weightCreateForm" class="weight-create-bar">
+                  <input
+                    id="weightNameInput"
+                    class="weight-name-input"
+                    type="text"
+                    maxlength="40"
+                    autocomplete="off"
+                    placeholder="Имя (напр. no_multi)"
+                  />
+                  <button id="weightCreateMbBtn" type="button" class="weight-mb-toggle is-mb" hidden title="Режим Мульти-поле для создаваемого файла">Мульти</button>
+                  <button id="weightCreateNewBtn" type="submit" class="weight-btn-good" title="Создать чистый файл весов с нуля">+ С нуля</button>
+                  <button id="weightCreateCopyBtn" type="submit" class="weight-btn-secondary" title="Создать копию текущих весов">Копия</button>
+                </form>
+              </div>
+            </div>
+            <div class="weight-popover-wrap" id="smartModelControl" hidden>
+              <button
+                id="smartModelTrigger"
+                type="button"
+                class="weight-trigger"
+                aria-haspopup="true"
+                aria-expanded="false"
+                title="Выбрать модель Zmey-smart (.h5)"
+              >
+                <span class="weight-file-label">Модель</span>
+                <span class="weight-trigger-name" id="smartModelActiveLabel">Нет .h5</span>
+                <span class="weight-trigger-caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="smartModelPopover" class="weight-popover" hidden>
+                <div class="weight-popover-head">
+                  <div class="weight-popover-head-main">
+                    <span class="weight-popover-title">Модели Zmey-smart (.h5)</span>
+                    <span class="weight-popover-count" id="smartModelCount">0 файлов</span>
+                  </div>
+                </div>
+                <div id="smartModelList" class="weight-file-list"></div>
+              </div>
+            </div>
           </div>
         </div>
         <div class="hero-badges">
           <span id="deviceBadge">CPU</span>
           <span id="boardSizeBadge">Карта 10x10</span>
-          <span id="inputGridBadge">Вход: 40 сигн. + 11×11</span>
+          <span id="inputGridBadge">Вход: 44 сигн. + 19×19</span>
           <span id="networkSourceBadge">Нейросеть: Python backend</span>
         </div>
       </header>
@@ -64,9 +114,17 @@
                 <option value="35">35x35</option>
               </select>
               </label>
-              <label>
-                Скорость
-                <input id="speedRange" type="range" min="1" max="64" value="8" />
+              <label class="speed-control" id="speedControl">
+                <span class="speed-label-row">
+                  <span>Скорость</span>
+                  <span id="speedPresetLabel" class="speed-preset-badge">Наблюдение</span>
+                </span>
+                <span class="speed-slider-wrap">
+                  <input id="speedRange" type="range" min="1" max="5" step="1" value="2" />
+                  <span class="speed-ticks" aria-hidden="true">
+                    <i></i><i></i><i></i><i></i><i></i>
+                  </span>
+                </span>
               </label>
             </div>
           </div>
@@ -160,7 +218,7 @@
           <div class="network-layout">
             <article id="networkGraphCard" class="viz-card wide">
               <h3>Граф сети</h3>
-              <canvas id="networkCanvas" width="1120" height="590"></canvas>
+              <canvas id="networkCanvas" width="1120" height="620"></canvas>
             </article>
 
             <article class="viz-card">
@@ -185,12 +243,19 @@
             </article>
 
             <article class="viz-card death-snapshot">
-              <h3>Итог игры</h3>
-              <canvas id="deathSnapshotCanvas" class="snake-canvas" width="500" height="500"></canvas>
+              <div class="death-card-head">
+                <h3>Итог игры</h3>
+                <div id="deathHeaderBadges" class="death-head-badges"></div>
+              </div>
+              <div class="death-stage">
+                <div id="deathEmptyState" class="death-empty-state" hidden>
+                  <p class="death-empty-msg">После первого эпизода здесь появятся<br />карта финала, последние шаги и риски.</p>
+                </div>
+                <canvas id="deathSnapshotCanvas" class="snake-canvas" width="500" height="500"></canvas>
+              </div>
               <div id="deathStepTimeline"></div>
-              <p id="deathSnapshotMeta" class="viz-note"></p>
-              <div id="deathChoiceMeta" hidden></div>
               <div id="deathRiskTable"></div>
+              <div id="deathChoiceMeta" hidden></div>
             </article>
           </div>
         </section>
