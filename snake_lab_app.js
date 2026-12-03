@@ -1368,6 +1368,7 @@ class SnakeLabApp {
     if (!this.evalResultBar) return;
     const res = this.state?.stats?.last_eval_result;
     if (isRunning) {
+      this.toggleClass(this.evalResultBar, "is-stale", false);
       this.setHidden(this.evalResultBar, false);
       const bs = Number(prog?.board_size ?? activeBoard);
       const done = Number(prog?.completed_episodes ?? 0);
@@ -1397,6 +1398,17 @@ class SnakeLabApp {
       this.setHidden(this.evalResultBar, true);
       return;
     }
+    const curEp = Number(this.state?.stats?.episode ?? 0);
+    const curUpd = Number(this.state?.stats?.updates ?? 0);
+    const hasEvalEp = res.model_episode !== undefined && res.model_episode !== null;
+    const evalEp = hasEvalEp ? Number(res.model_episode) : null;
+    const hasEvalUpd = res.model_updates !== undefined && res.model_updates !== null;
+    const evalUpd = hasEvalUpd ? Number(res.model_updates) : null;
+    const isStale = !isSmartMode && (
+      (evalEp !== null && curEp !== evalEp)
+      || (evalUpd !== null && curUpd !== evalUpd)
+    );
+    this.toggleClass(this.evalResultBar, "is-stale", isStale);
     this.setHidden(this.evalResultBar, false);
     const bs = Number(res.board_size ?? 10);
     const eps = Number(res.episodes ?? 0);
@@ -1406,10 +1418,12 @@ class SnakeLabApp {
     const fillPct = Number(res.avg_fill_pct ?? 0).toFixed(1);
     const elapsedDone = res.elapsed_s !== undefined ? `${Number(res.elapsed_s).toFixed(1)}с` : "";
     const pureTag = res.pure_policy ? " • pure" : "";
-    this.evalResultBar.title = `Тест ${bs}×${bs} (${eps} игр${pureTag}): ${winPct}% побед • ср. ${avgScore}/${maxV} (${fillPct}%)${elapsedDone ? ` • ${elapsedDone}` : ""}`;
+    const epTag = !isSmartMode && evalEp !== null ? ` • эп. ${evalEp}${isStale ? " (устар.)" : ""}` : "";
+    const epShort = !isSmartMode && evalEp !== null ? ` • эп.${evalEp}${isStale ? "*" : ""}` : "";
+    this.evalResultBar.title = `Тест ${bs}×${bs} (${eps} игр${pureTag}${epTag}): ${winPct}% побед • ср. ${avgScore}/${maxV} (${fillPct}%)${elapsedDone ? ` • ${elapsedDone}` : ""}`;
     this.setHtml(
       this.evalResultBar,
-      `<div class="eval-bar-row"><span class="eval-bar-main">Тест ${bs}×${bs} (${eps}): <strong>${winPct}%</strong></span><span class="eval-bar-meta">${avgScore}/${maxV} (${fillPct}%)</span></div>`
+      `<div class="eval-bar-row"><span class="eval-bar-main">Тест ${bs}×${bs} (${eps}): <strong>${winPct}%</strong></span><span class="eval-bar-meta">${avgScore}/${maxV} (${fillPct}%)${epShort}</span></div>`
     );
   }
 

@@ -1760,11 +1760,13 @@ class SnakeWebBackend:
             "rt": self._runtime_payload(),
         }
         if self.board_eval_results:
-            packed_stats["ev"] = {
+            fresh_ev = {
                 str(k): dict(v)
                 for k, v in self.board_eval_results.items()
-                if isinstance(v, dict)
+                if isinstance(v, dict) and self._is_eval_entry_fresh(v)
             }
+            if fresh_ev:
+                packed_stats["ev"] = fresh_ev
         return packed_stats
 
     def _unpack_aux_stats(self, payload: dict[str, Any], *, include_runtime: bool = False) -> None:
@@ -1852,7 +1854,6 @@ class SnakeWebBackend:
 
         self.board_eval_results = {}
         ev_map = payload.get("ev", {})
-        expected_eval_kind = self._active_eval_kind()
         if isinstance(ev_map, dict):
             for key, raw_ev in ev_map.items():
                 if not isinstance(raw_ev, dict):
@@ -1863,10 +1864,10 @@ class SnakeWebBackend:
                     continue
                 if board_size not in BOARD_SIZES:
                     continue
-                if raw_ev.get("agent_kind") != expected_eval_kind:
-                    continue
                 entry = dict(raw_ev)
                 entry["board_size"] = board_size
+                if not self._is_eval_entry_fresh(entry):
+                    continue
                 self.board_eval_results[board_size] = entry
         self._select_board_eval_result()
 
@@ -1877,12 +1878,33 @@ class SnakeWebBackend:
         self._unpack_aux_stats(payload, include_runtime=include_runtime)
     # =========================================================================
 
+    def _is_eval_entry_fresh(self, entry: dict[str, Any] | None) -> bool:
+        if not isinstance(entry, dict) or entry.get("agent_kind") != self._active_eval_kind():
+            return False
+        if self.mode == "smart":
+            return True
+        if "model_episode" in entry and entry["model_episode"] is not None:
+            try:
+                if int(entry["model_episode"]) != int(self.episode_counter):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        if "model_updates" in entry and entry["model_updates"] is not None:
+            try:
+                if int(entry["model_updates"]) != int(getattr(self.agent, "total_updates", 0)):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
     def _select_board_eval_result(self, board_size: int | None = None) -> None:
         size = int(self.game.board_size if board_size is None else board_size)
         entry = self.board_eval_results.get(size)
-        if isinstance(entry, dict) and entry.get("agent_kind") == self._active_eval_kind():
+        if self._is_eval_entry_fresh(entry):
             self.last_eval_result = dict(entry)
         else:
+            if size in self.board_eval_results:
+                self.board_eval_results.pop(size, None)
             self.last_eval_result = None
 
     def _persist_active_eval_result(self, result: dict[str, Any]) -> None:
@@ -1910,6 +1932,8 @@ class SnakeWebBackend:
 
     def _record_eval_result(self, result: dict[str, Any]) -> None:
         copied = dict(result)
+        copied["model_episode"] = int(self.episode_counter)
+        copied["model_updates"] = int(getattr(self.agent, "total_updates", 0)) if self.mode != "smart" else 0
         board_size = int(copied.get("board_size", self.game.board_size))
         self.last_eval_result = copied
         self.board_eval_results[board_size] = dict(copied)

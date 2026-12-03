@@ -932,12 +932,25 @@ class TestWebBackendAndApi(unittest.TestCase):
                 finally:
                     backend.shutdown(fast=False)
 
-                # Restarting backend restores last_eval_result from snake_model_stats.json
+                # Restarting backend restores last_eval_result from snake_model_stats.json while training episode hasn't changed
                 backend_restarted = web_backend.SnakeWebBackend(force_cpu=True)
                 try:
                     self.assertEqual(backend_restarted._checkpoint_path().name, "snake_ppo_20x20_ft.pt")
                     self.assertIsNotNone(backend_restarted.last_eval_result)
                     self.assertEqual(backend_restarted.last_eval_result["episodes"], 2)
+                    self.assertEqual(backend_restarted.last_eval_result["model_episode"], backend_restarted.episode_counter)
+
+                    # Simulate further training -> switching/saving & restarting must prune stale eval
+                    with backend_restarted.lock:
+                        backend_restarted._record_training_completion(
+                            {"score": 90, "step_count": 320, "reason": "apple_cap", "board_size": 10},
+                            update_death_snapshot=False,
+                        )
+                    self.assertTrue(backend_restarted.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    self.assertTrue(backend_restarted.handle_command({"type": "set_weight_file", "value": "snake_ppo_20x20_ft.pt"})["ok"])
+                    self.assertIsNone(backend_restarted.last_eval_result)
+                    stats_pruned = json.loads((tmp / "snake_model_stats.json").read_text(encoding="utf-8"))
+                    self.assertNotIn("ev", stats_pruned.get("models", {}).get("snake_ppo_20x20_ft", {}))
                 finally:
                     backend_restarted.shutdown(fast=False)
             finally:
