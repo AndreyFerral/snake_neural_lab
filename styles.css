@@ -96,10 +96,8 @@ h3 { font-size: 1.06rem; }
 .decision-pill.is-chosen .dir { color: var(--accent); }
 
 .eval-result-bar { position: relative; overflow: hidden; padding: 8px 12px; border-radius: 9px; background: rgba(92, 214, 173, 0.10); border: 1px solid rgba(92, 214, 173, 0.28); color: var(--text); font-size: 0.77rem; line-height: 1.25; }
-.eval-result-bar.is-stale { background: rgba(255, 179, 71, 0.08); border-color: rgba(255, 179, 71, 0.26); color: var(--muted); }
 .eval-result-bar[hidden] { display: none; }
 .eval-result-bar strong { color: var(--good); }
-.eval-result-bar.is-stale strong { color: var(--accent); }
 .eval-bar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; white-space: nowrap; }
 .eval-bar-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .eval-bar-meta { flex-shrink: 0; color: var(--muted); font-size: 0.74rem; font-variant-numeric: tabular-nums; }
