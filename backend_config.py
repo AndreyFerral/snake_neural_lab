@@ -81,13 +81,16 @@ PPO_FOOD_STEP_AWAY_PENALTY = 0.04
 CPU_BATCH_SIZE = 64
 HIDDEN_LAYER_1 = 64
 HIDDEN_LAYER_2 = 32
-PPO_MAP_SIZE = 11
-PPO_MAP_CHANNELS = 4
-PPO_CONV1_CHANNELS = 24
+PPO_MAP_SIZE = 19
+PPO_MAP_CHANNELS = 6
+PPO_CONV1_CHANNELS = 20
 PPO_CONV2_CHANNELS = 32
-PPO_MAP_FEAT_SIZE = 48
-PPO_HIDDEN_LAYER_1 = 128
-PPO_HIDDEN_LAYER_2 = 64
+PPO_MAP_FEAT_SIZE = 64
+PPO_GRU_DIM = 96
+PPO_CNN_STRIDE1 = 2
+PPO_CNN_RESBLOCKS = 1
+PPO_HIDDEN_LAYER_1 = 96
+PPO_HIDDEN_LAYER_2 = 48
 PPO_EXTRA_SIGNAL_LABELS = (
     "area_ratio_forward",
     "area_ratio_left",
@@ -95,6 +98,10 @@ PPO_EXTRA_SIGNAL_LABELS = (
     "fill_ratio",
     "food_dist_norm",
     "tail_dist_norm",
+    "hunger_ratio",
+    "prev_act_forward",
+    "prev_act_left",
+    "prev_act_right",
 )
 PPO_SIGNAL_LABELS = GLOBAL_SIGNAL_LABELS + PPO_EXTRA_SIGNAL_LABELS
 
@@ -158,46 +165,50 @@ REASON_LABELS = {
 }
 
 SIGNAL_LABELS = {
-    "food_ahead": "🍎↑",
-    "food_left": "🍎←",
-    "food_right": "🍎→",
-    "food_behind": "🍎↓",
-    "apple_step_forward": "🍎+↑",
-    "apple_step_left": "🍎+←",
-    "apple_step_right": "🍎+→",
-    "food_reachable": "🍎🟢",
+    "food_ahead": "🍎 ↑",
+    "food_left": "🍎 ←",
+    "food_right": "🍎 →",
+    "food_behind": "🍎 ↓",
+    "apple_step_forward": "🎯 ↑",
+    "apple_step_left": "🎯 ←",
+    "apple_step_right": "🎯 →",
+    "food_reachable": "🍎\u2009🟢",
     "danger_forward": "💀 ↑",
     "danger_left": "💀 ←",
     "danger_right": "💀 →",
-    "tail_ahead": "🐍↑",
-    "tail_left": "🐍←",
-    "tail_right": "🐍→",
-    "tail_behind": "🐍↓",
-    "tail_blocked_forward": "⛔↑",
-    "tail_blocked_left": "⛔←",
-    "tail_blocked_right": "⛔→",
-    "tail_close_forward": "🐍🤏↑",
-    "tail_close_left": "🐍🤏←",
-    "tail_close_right": "🐍🤏→",
-    "partition_forward": "🧩↑",
-    "partition_left": "🧩←",
-    "partition_right": "🧩→",
+    "tail_ahead": "🐍 ↑",
+    "tail_left": "🐍 ←",
+    "tail_right": "🐍 →",
+    "tail_behind": "🐍 ↓",
+    "tail_blocked_forward": "⛔ ↑",
+    "tail_blocked_left": "⛔ ←",
+    "tail_blocked_right": "⛔ →",
+    "tail_close_forward": "🐍\u2009🤏 ↑",
+    "tail_close_left": "🐍\u2009🤏 ←",
+    "tail_close_right": "🐍\u2009🤏 →",
+    "partition_forward": "🧩 ↑",
+    "partition_left": "🧩 ←",
+    "partition_right": "🧩 →",
     "endgame": "🏁",
-    "pocket_split_forward": "🕳️↑",
-    "pocket_split_left": "🕳️←",
-    "pocket_split_right": "🕳️→",
+    "pocket_split_forward": "🕳️ ↑",
+    "pocket_split_left": "🕳️ ←",
+    "pocket_split_right": "🕳️ →",
     "hunger_high": "⏳",
     "hunger_critical": "🔥",
-    "board_split": "🧩!",
-    "pocket_merge_forward": "🔗↑",
-    "pocket_merge_left": "🔗←",
-    "pocket_merge_right": "🔗→",
-    "area_ratio_forward": "📐↑",
-    "area_ratio_left": "📐←",
-    "area_ratio_right": "📐→",
+    "board_split": "🧩 !",
+    "pocket_merge_forward": "🔗 ↑",
+    "pocket_merge_left": "🔗 ←",
+    "pocket_merge_right": "🔗 →",
+    "area_ratio_forward": "📐 ↑",
+    "area_ratio_left": "📐 ←",
+    "area_ratio_right": "📐 →",
     "fill_ratio": "📊",
-    "food_dist_norm": "🍎📏",
-    "tail_dist_norm": "🐍📏",
+    "food_dist_norm": "🍎\u2009📏",
+    "tail_dist_norm": "🐍\u2009📏",
+    "hunger_ratio": "⏳ %",
+    "prev_act_forward": "↩ ↑",
+    "prev_act_left": "↩ ←",
+    "prev_act_right": "↩ →",
 }
 
 TERMINAL_REASONS = (
@@ -247,3 +258,113 @@ except ValueError:
     HUNGER_CRITICAL_IDX = 29
     BOARD_SPLIT_IDX = 30
     POCKET_MERGE_START_IDX = 31
+
+
+SPEED_PRESET_MIN = 1
+SPEED_PRESET_MAX = 5
+DEFAULT_SPEED_PRESET = 2
+SPEED_PRESET_VERSION = 2
+
+SPEED_PRESETS: tuple[dict[str, object], ...] = (
+    {
+        "id": 1,
+        "key": "inspect",
+        "label": "Разбор",
+        "ai_fps": 1.5,
+        "train_visual_fps": 1.5,
+        "ppo_batch_hz": 5.0,
+        "dqn_burst": 1,
+        "network_ai_ms": 0,
+        "network_train_ms": 0,
+        "detail_ai_ms": 0,
+        "detail_train_ms": 0,
+        "chart_ms": 500,
+    },
+    {
+        "id": 2,
+        "key": "watch",
+        "label": "Наблюдение",
+        "ai_fps": 8.0,
+        "train_visual_fps": 8.0,
+        "ppo_batch_hz": 25.0,
+        "dqn_burst": 4,
+        "network_ai_ms": 250,
+        "network_train_ms": 500,
+        "detail_ai_ms": 200,
+        "detail_train_ms": 800,
+        "chart_ms": 900,
+    },
+    {
+        "id": 3,
+        "key": "fast",
+        "label": "Быстро",
+        "ai_fps": 20.0,
+        "train_visual_fps": 20.0,
+        "ppo_batch_hz": 55.0,
+        "dqn_burst": 8,
+        "network_ai_ms": 500,
+        "network_train_ms": 1000,
+        "detail_ai_ms": 400,
+        "detail_train_ms": 1200,
+        "chart_ms": 1200,
+    },
+    {
+        "id": 4,
+        "key": "max",
+        "label": "Макс",
+        "ai_fps": 45.0,
+        "train_visual_fps": 36.0,
+        "ppo_batch_hz": None,
+        "dqn_burst": 16,
+        "network_ai_ms": 1000,
+        "network_train_ms": 2000,
+        "detail_ai_ms": 600,
+        "detail_train_ms": 1500,
+        "chart_ms": 1500,
+    },
+    {
+        "id": 5,
+        "key": "turbo",
+        "label": "Турбо",
+        "ai_fps": 64.0,
+        "train_visual_fps": 60.0,
+        "ppo_batch_hz": None,
+        "dqn_burst": 32,
+        "network_ai_ms": 2000,
+        "network_train_ms": 5000,
+        "detail_ai_ms": 1000,
+        "detail_train_ms": 2500,
+        "chart_ms": 2500,
+    },
+)
+
+
+def coerce_speed_preset(value: object, *, legacy: bool = False) -> int:
+    """Нормализует номер режима скорости (1..5), при необходимости конвертируя старую шкалу 1..64."""
+    import math
+
+    if isinstance(value, bool):
+        return DEFAULT_SPEED_PRESET
+    try:
+        raw = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_SPEED_PRESET
+    if not math.isfinite(raw):
+        return DEFAULT_SPEED_PRESET
+    num = int(round(raw))
+    if legacy or num > SPEED_PRESET_MAX:
+        if num <= 3:
+            return 1
+        if num <= 12:
+            return 2
+        if num <= 28:
+            return 3
+        if num <= 48:
+            return 4
+        return 5
+    return max(SPEED_PRESET_MIN, min(SPEED_PRESET_MAX, num))
+
+
+def get_speed_preset(level: object) -> dict[str, object]:
+    """Возвращает словарь настроек для выбранного режима скорости 1..5."""
+    return SPEED_PRESETS[coerce_speed_preset(level) - 1]

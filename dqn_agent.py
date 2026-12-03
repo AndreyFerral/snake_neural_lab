@@ -95,6 +95,14 @@ class ReplayBuffer:
         self.permanent_capacity = 2000
         self._perm_size = 0
         self.permanent_position = 0
+        perm_tree_cap = 1
+        perm_tree_depth = 0
+        while perm_tree_cap < self.permanent_capacity:
+            perm_tree_cap <<= 1
+            perm_tree_depth += 1
+        self._perm_tree_cap = perm_tree_cap
+        self._perm_tree_depth = perm_tree_depth
+        self._perm_tree = np.zeros(2 * perm_tree_cap, dtype=np.float64)
         self._perm_states: np.ndarray | None = None
         self._perm_next_states: np.ndarray | None = None
         self._perm_actions = np.empty(self.permanent_capacity, dtype=np.int64)
@@ -116,17 +124,55 @@ class ReplayBuffer:
         self._perm_states = np.empty((self.permanent_capacity, state_dim), dtype=np.float32)
         self._perm_next_states = np.empty((self.permanent_capacity, state_dim), dtype=np.float32)
 
-    def _tree_set(self, data_idx: int, raw_priority: float) -> None:
+    def _sumtree_set(self, tree: np.ndarray, tree_cap: int, data_idx: int, raw_priority: float) -> None:
+        """Обновляет приоритет листа в SumTree за O(log N)."""
         scaled = float(max(raw_priority, self.priority_epsilon)) ** self.alpha
         if not np.isfinite(scaled):
             scaled = float(self._priority_cap) ** self.alpha
-        node = self._tree_cap + data_idx
-        tree = self._tree
+        node = tree_cap + data_idx
         tree[node] = scaled
         node >>= 1
         while node >= 1:
             tree[node] = tree[node << 1] + tree[(node << 1) | 1]
             node >>= 1
+
+    def _tree_set(self, data_idx: int, raw_priority: float) -> None:
+        self._sumtree_set(self._tree, self._tree_cap, data_idx, raw_priority)
+
+    def _perm_tree_set(self, perm_idx: int, raw_priority: float) -> None:
+        self._sumtree_set(self._perm_tree, self._perm_tree_cap, perm_idx, raw_priority)
+
+    def _sumtree_sample_stratified(
+        self,
+        tree: np.ndarray,
+        tree_cap: int,
+        tree_depth: int,
+        size: int,
+        batch_size: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Стратифицированное O(log N) сэмплирование из SumTree."""
+        total = float(tree[1])
+        if total <= 0.0 or not np.isfinite(total):
+            indices = np.random.randint(0, size, size=batch_size, dtype=np.int64)
+            probs = np.full(batch_size, 1.0 / size, dtype=np.float64)
+            return indices, probs
+
+        segment = total / batch_size
+        offsets = np.random.random(batch_size)
+        targets = (np.arange(batch_size, dtype=np.float64) + offsets) * segment
+        np.clip(targets, 0.0, total * (1.0 - 1e-12), out=targets)
+
+        idx = np.ones(batch_size, dtype=np.int64)
+        for _ in range(tree_depth):
+            left = idx << 1
+            left_vals = tree[left]
+            go_right = targets > left_vals
+            targets = np.where(go_right, targets - left_vals, targets)
+            idx = np.where(go_right, left + 1, left)
+
+        indices = np.clip(idx - tree_cap, 0, size - 1)
+        probs = np.maximum(tree[tree_cap + indices], 1e-12) / total
+        return indices, probs
 
     def push(
         self,
@@ -187,6 +233,7 @@ class ReplayBuffer:
             self._perm_discounts[perm_idx] = float(discount)
             self._perm_priority_scales[perm_idx] = scale
             self.permanent_priorities[perm_idx] = safe_priority
+            self._perm_tree_set(perm_idx, safe_priority)
             self.permanent_position = (perm_idx + 1) % self.permanent_capacity
 
     def sample(
@@ -201,29 +248,10 @@ class ReplayBuffer:
         target_perm_size = min(int(batch_size * 0.125), perm_size_available)
         regular_batch_size = max(1, batch_size - target_perm_size)
 
-        # 1. Стратифицированное O(log N) сэмплирование из SumTree
-        tree = self._tree
-        total = float(tree[1])
-        if total <= 0.0 or not np.isfinite(total):
-            regular_indices = np.random.randint(0, size, size=regular_batch_size, dtype=np.int64)
-            regular_probs = np.full(regular_batch_size, 1.0 / size, dtype=np.float64)
-        else:
-            segment = total / regular_batch_size
-            offsets = np.random.random(regular_batch_size)
-            targets = (np.arange(regular_batch_size, dtype=np.float64) + offsets) * segment
-            np.clip(targets, 0.0, total * (1.0 - 1e-12), out=targets)
-
-            idx = np.ones(regular_batch_size, dtype=np.int64)
-            for _ in range(self._tree_depth):
-                left = idx << 1
-                left_vals = tree[left]
-                go_right = targets > left_vals
-                targets = np.where(go_right, targets - left_vals, targets)
-                idx = np.where(go_right, left + 1, left)
-
-            regular_indices = np.clip(idx - self._tree_cap, 0, size - 1)
-            regular_probs = np.maximum(tree[self._tree_cap + regular_indices], 1e-12) / total
-
+        # 1. Стратифицированное O(log N) сэмплирование из основного и постоянного SumTree
+        regular_indices, regular_probs = self._sumtree_sample_stratified(
+            self._tree, self._tree_cap, self._tree_depth, size, regular_batch_size
+        )
         regular_weights = np.power(size * regular_probs, -self.beta)
 
         states_batch = self._states[regular_indices]
@@ -236,16 +264,10 @@ class ReplayBuffer:
         final_indices = regular_indices
 
         if target_perm_size > 0 and self._perm_states is not None and self._perm_next_states is not None:
-            perm_priorities = self.permanent_priorities[:perm_size_available].astype(np.float64, copy=False)
-            perm_scaled = np.power(np.maximum(perm_priorities, self.priority_epsilon), self.alpha)
-            perm_total = float(perm_scaled.sum())
-            if perm_total <= 0.0 or not np.isfinite(perm_total):
-                perm_probs = np.full(perm_size_available, 1.0 / perm_size_available, dtype=np.float64)
-            else:
-                perm_probs = perm_scaled / perm_total
-
-            perm_indices = np.random.choice(perm_size_available, size=target_perm_size, replace=False, p=perm_probs)
-            perm_weights = np.power(perm_size_available * perm_probs[perm_indices], -self.beta)
+            perm_indices, perm_probs = self._sumtree_sample_stratified(
+                self._perm_tree, self._perm_tree_cap, self._perm_tree_depth, perm_size_available, target_perm_size
+            )
+            perm_weights = np.power(perm_size_available * perm_probs, -self.beta)
 
             states_batch = np.concatenate((states_batch, self._perm_states[perm_indices]), axis=0)
             next_states_batch = np.concatenate((next_states_batch, self._perm_next_states[perm_indices]), axis=0)
@@ -304,6 +326,7 @@ class ReplayBuffer:
                 perm_idx = abs(index) - 1
                 if 0 <= perm_idx < perm_size:
                     self.permanent_priorities[perm_idx] = clipped
+                    self._perm_tree_set(perm_idx, clipped)
 
             self.max_priority = max(min(self.max_priority, self._priority_cap), clipped)
 
@@ -425,6 +448,24 @@ class DQNAgent:
         *,
         snake_length: int = 1,
     ) -> tuple[int, np.ndarray, bool, int]:
+        net = self.online_net
+        if (
+            self.device.type == "cpu"
+            and isinstance(net, QNetwork)
+            and net.hidden1_layer.weight.dtype == torch.float32
+        ):
+            x = np.asarray(state, dtype=np.float32).ravel()
+            if x.shape[0] == self.input_size:
+                h1 = np.tanh(net.hidden1_layer.weight.detach().numpy() @ x + net.hidden1_layer.bias.detach().numpy())
+                h2 = np.tanh(net.hidden2_layer.weight.detach().numpy() @ h1 + net.hidden2_layer.bias.detach().numpy())
+                v = float((net.value_head.weight.detach().numpy() @ h2 + net.value_head.bias.detach().numpy())[0])
+                adv = net.advantage_head.weight.detach().numpy() @ h2 + net.advantage_head.bias.detach().numpy()
+                q_np = (v + (adv - float(adv.mean()))).astype(np.float32, copy=False)
+                greedy_action = int(np.argmax(q_np))
+                was_random = bool(training and random.random() < self.epsilon)
+                action = random.randrange(len(MODEL_ACTION_LABELS)) if was_random else greedy_action
+                return action, q_np, was_random, greedy_action
+
         state_tensor = self._array_to_float_tensor(state)
         with torch.inference_mode():
             q_values = self.online_net(state_tensor).squeeze(0)

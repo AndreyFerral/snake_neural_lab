@@ -23,8 +23,11 @@ from backend_config import (
     DIRECTIONS,
     FOOD_REACHABLE_IDX,
     POCKET_SPLIT_START_IDX,
+    PPO_CNN_RESBLOCKS,
+    PPO_CNN_STRIDE1,
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
+    PPO_GRU_DIM,
     PPO_HIDDEN_LAYER_1,
     PPO_HIDDEN_LAYER_2,
     PPO_MAP_CHANNELS,
@@ -133,51 +136,21 @@ def load_ppo_checkpoint(
     state_key = "best_policy_net" if (use_best_net and isinstance(payload.get("best_policy_net"), dict)) else "policy_net"
     net_state = payload.get(state_key)
     if not isinstance(net_state, dict):
+        net_state = payload.get("online_net")
+    if not isinstance(net_state, dict):
         raise ValueError(f"Missing {state_key} in {ckpt_path}")
 
-    w1 = net_state.get("hidden1_layer.weight")
-    w2 = net_state.get("hidden2_layer.weight")
-    c0 = net_state.get("map_conv.0.weight")
-    c2 = net_state.get("map_conv.2.weight")
-    mp = net_state.get("map_proj.weight")
-
-    map_channels = int(c0.shape[1]) if torch.is_tensor(c0) else PPO_MAP_CHANNELS
-    conv1_channels = int(c0.shape[0]) if torch.is_tensor(c0) else PPO_CONV1_CHANNELS
-    conv2_channels = int(c2.shape[0]) if torch.is_tensor(c2) else PPO_CONV2_CHANNELS
-    map_feat_size = int(mp.shape[0]) if torch.is_tensor(mp) else PPO_MAP_FEAT_SIZE
-    hidden1 = int(w1.shape[0]) if torch.is_tensor(w1) else PPO_HIDDEN_LAYER_1
-    hidden2 = int(w2.shape[0]) if torch.is_tensor(w2) else PPO_HIDDEN_LAYER_2
-    sig_count = int(w1.shape[1]) - map_feat_size if torch.is_tensor(w1) else len(PPO_SIGNAL_LABELS)
-
-    # Определяем map_size по conv_out_dim
-    conv_out_dim = int(mp.shape[1]) if torch.is_tensor(mp) else 800
-    map_size = PPO_MAP_SIZE
-    for cand in (9, 11, 13, 15):
-        probe = PPOAgent(
-            global_signal_count=sig_count,
-            device=torch.device("cpu"),
-            map_channels=map_channels,
-            map_size=cand,
-            conv1_channels=conv1_channels,
-            conv2_channels=conv2_channels,
-            map_feat_size=map_feat_size,
-            hidden1=hidden1,
-            hidden2=hidden2,
-        )
-        if int(probe.online_net.map_proj.weight.shape[1]) == conv_out_dim:
-            map_size = cand
-            break
-
     kwargs: dict[str, Any] = {
-        "global_signal_count": sig_count,
+        "global_signal_count": int(payload.get("sig_dim", len(PPO_SIGNAL_LABELS))),
         "device": torch.device("cpu"),
-        "map_channels": map_channels,
-        "map_size": map_size,
-        "conv1_channels": conv1_channels,
-        "conv2_channels": conv2_channels,
-        "map_feat_size": map_feat_size,
-        "hidden1": hidden1,
-        "hidden2": hidden2,
+        "map_channels": int(payload.get("map_channels", PPO_MAP_CHANNELS)),
+        "map_size": int(payload.get("map_size", PPO_MAP_SIZE)),
+        "conv1_channels": int(payload.get("base_ch", PPO_CONV1_CHANNELS)),
+        "conv2_channels": int(payload.get("out_ch", PPO_CONV2_CHANNELS)),
+        "map_feat_size": int(payload.get("map_feat", PPO_MAP_FEAT_SIZE)),
+        "gru_dim": int(payload.get("gru_dim", PPO_GRU_DIM)),
+        "stride1": int(payload.get("stride1", PPO_CNN_STRIDE1)),
+        "resblocks": int(payload.get("resblocks", PPO_CNN_RESBLOCKS)),
     }
     if tail_blocked_logit_bias is not None:
         kwargs["tail_blocked_logit_bias"] = float(tail_blocked_logit_bias)
@@ -218,8 +191,10 @@ def evaluate_ppo(
     for ep_idx in range(episodes):
         env = SnakeEnv(board_size=board_size)
         env.reset(return_obs=False)
+        agent.reset_live_state()
+        agent.reset_showcase_state()
         trace: list[dict[str, Any]] = []
-        ep_cap = max_steps_cap or (board_size * board_size * 80)
+        ep_cap = max_steps_cap or (board_size * board_size * 100)
 
         while not env.done and env.step_count < ep_cap:
             t_env0 = time.perf_counter()

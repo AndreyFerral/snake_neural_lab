@@ -172,6 +172,32 @@ class SnakeEnv:
         self._area_ratio_cache_vec = self._nb_area.copy()
         self._all_empty_reachable_step = self.step_count if all_reach else -1
         if want_ego:
+            if self._nb_ego.shape[0] >= 6:
+                self._nb_ego[4].fill(0.0)
+                self._nb_ego[5].fill(0.0)
+                d = int(self.direction)
+                if d == 0:
+                    dfx, dfy, drx, dry = 0, -1, 1, 0
+                elif d == 1:
+                    dfx, dfy, drx, dry = 1, 0, 0, 1
+                elif d == 2:
+                    dfx, dfy, drx, dry = 0, 1, -1, 0
+                else:
+                    dfx, dfy, drx, dry = -1, 0, 0, -1
+                radius = win // 2
+                hx, hy = self.snake[0]
+                tx, ty = self.snake[-1]
+                tdx, tdy = tx - hx, ty - hy
+                t_row = radius - (tdx * dfx + tdy * dfy)
+                t_col = radius + (tdx * drx + tdy * dry)
+                if 0 <= t_row < win and 0 <= t_col < win:
+                    self._nb_ego[4, t_row, t_col] = 1.0
+                for rx_abs, ry_abs in self.recent_heads:
+                    rx, ry = rx_abs - hx, ry_abs - hy
+                    h_row = radius - (rx * dfx + ry * dfy)
+                    h_col = radius + (rx * drx + ry * dry)
+                    if 0 <= h_row < win and 0 <= h_col < win:
+                        self._nb_ego[5, h_row, h_col] = min(1.0, float(self._nb_ego[5, h_row, h_col]) + 0.25)
             self._ego_map_cache_step = self.step_count
             self._ego_map_cache_size = win
             self._ego_map_cache_arr = self._nb_ego.copy()
@@ -200,6 +226,7 @@ class SnakeEnv:
         self.last_steps_without_food = getattr(self, 'steps_without_food', 0)
         center = self.board_size // 2
         self.direction = 1
+        self.last_relative_action = -1
         self.score = 0
         self.step_count = 0
         self.steps_without_food = 0
@@ -285,16 +312,19 @@ class SnakeEnv:
                 "danger": float(signals[8]),
                 "tail_blocked": float(signals[15]),
                 "space_tight": _space_tight_fast(0),
+                "area_ratio": float(areas[0]),
             },
             "left": {
                 "danger": float(signals[9]),
                 "tail_blocked": float(signals[16]),
                 "space_tight": _space_tight_fast(1),
+                "area_ratio": float(areas[1]),
             },
             "right": {
                 "danger": float(signals[10]),
                 "tail_blocked": float(signals[17]),
                 "space_tight": _space_tight_fast(2),
+                "area_ratio": float(areas[2]),
             },
         }
 
@@ -341,6 +371,14 @@ class SnakeEnv:
 
         chosen_direction = self._normalize_direction(direction)
         previous_direction = self.direction
+        if chosen_direction == previous_direction:
+            self.last_relative_action = 0
+        elif chosen_direction == (previous_direction - 1) % 4:
+            self.last_relative_action = 1
+        elif chosen_direction == (previous_direction + 1) % 4:
+            self.last_relative_action = 2
+        else:
+            self.last_relative_action = -1
         self.direction = chosen_direction
 
         head, move = self.snake[0], DIRECTIONS[chosen_direction]
@@ -725,11 +763,13 @@ class SnakeEnv:
 
     def get_egocentric_map(self, window_size: int = PPO_MAP_SIZE) -> np.ndarray:
         """
-        Возвращает эгоцентричную карту (4, W, W) вокруг головы, повёрнутую по курсу:
+        Возвращает эгоцентричную карту (6, W, W) вокруг головы, повёрнутую по курсу:
           0: wall (стена / граница поля)
           1: body_ttl (1.0 у головы -> ~0 у хвоста; сколько ходов клетка ещё занята)
           2: food (1.0 в клетке яблока, если оно в окне)
           3: reachable (1.0 для достижимых из головы свободных клеток / кончика хвоста)
+          4: tail_tip (1.0 в клетке кончика хвоста, если он в окне)
+          5: revisit_heat (накопленный след недавних посещений головы, +0.25 до 1.0)
         Верх окна (row=0) — впереди змеи, лево — слева, право — справа.
         """
         win = max(3, int(window_size))
@@ -752,11 +792,11 @@ class SnakeEnv:
         return self._area_ratio_cache_vec
 
     def get_ppo_signals(self, target_size: int = STARTUP_BOARD_SIZE) -> np.ndarray:
-        """Расширенный вектор сигналов для PPO: 34 базовых + 3 area_ratio + 3 масштабно-инвариантных."""
+        """Расширенный вектор сигналов для PPO-v2: 34 базовых + 3 area_ratio + 7 масштаб/голод/прошлое действие = 44."""
         if self.step_count == self._ppo_obs_cache_step and self._ppo_obs_cache_vec is not None:
             return self._ppo_obs_cache_vec
         if self.step_count != self._obs_cache_step:
-            # Один объединённый Numba-проход сразу строит 34 сигнала, 3 area_ratio и 11x11 эго-карту
+            # Один объединённый Numba-проход сразу строит 34 сигнала, 3 area_ratio и WxW эго-карту
             self._compute_numba_fused(want_ego=True, win=PPO_MAP_SIZE)
         base = self.get_extra_signals(target_size)
         ratios = self.get_ppo_area_ratios()
@@ -765,10 +805,17 @@ class SnakeEnv:
         hx, hy = self.snake[0]
         fx, fy = self.food
         tx, ty = self.snake[-1]
+        h_lim = max(1.0, float(hunger_budget_for(self.score, n)))
+        hr = min(1.5, float(self.steps_without_food) / h_lim)
+        pa = int(getattr(self, "last_relative_action", -1))
         scale_feats = np.array([
             float(len(self.snake)) / float(max(1, n * n)),
             float(abs(fx - hx) + abs(fy - hy)) / max_dist,
             float(abs(tx - hx) + abs(ty - hy)) / max_dist,
+            hr,
+            1.0 if pa == 0 else 0.0,
+            1.0 if pa == 1 else 0.0,
+            1.0 if pa == 2 else 0.0,
         ], dtype=np.float32)
         vec = np.concatenate((base, ratios, scale_feats), axis=0).astype(np.float32)
         self._ppo_obs_cache_step = self.step_count
@@ -784,6 +831,7 @@ class SnakeEnv:
         return {
             "board_size": self.board_size,
             "direction": self.direction,
+            "last_relative_action": int(getattr(self, "last_relative_action", -1)),
             "score": self.score,
             "step_count": self.step_count,
             "steps_without_food": self.steps_without_food,
@@ -805,6 +853,7 @@ class SnakeEnv:
         return {
             "board_size": self.board_size,
             "direction": self.direction,
+            "last_relative_action": int(getattr(self, "last_relative_action", -1)),
             "score": self.score,
             "step_count": self.step_count,
             "steps_without_food": self.steps_without_food,
@@ -829,6 +878,7 @@ class SnakeEnv:
             self.snake = [(int(p[0]), int(p[1])) for p in payload.get("snake", [])]
             self.food = (int(payload["food"][0]), int(payload["food"][1]))
             self.direction = int(payload.get("direction", 1))
+            self.last_relative_action = int(payload.get("last_relative_action", -1))
             self.score = int(payload.get("score", 0))
             self.step_count = int(payload.get("step_count", 0))
             self.steps_without_food = int(payload.get("steps_without_food", 0))

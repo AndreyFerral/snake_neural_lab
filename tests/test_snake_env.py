@@ -68,11 +68,13 @@ class TestSnakeEnv(unittest.TestCase):
         env = SnakeEnv(board_size=10)
         env.reset()
         obs = env.get_observation_grid()
+        areas = env.get_ppo_area_ratios()
         risks = env.relative_move_risks()
         for idx, key in enumerate(("forward", "left", "right")):
             self.assertEqual(risks[key]["danger"], float(obs[8 + idx]))
             self.assertEqual(risks[key]["tail_blocked"], float(obs[15 + idx]))
             self.assertEqual(risks[key]["space_tight"], env._is_space_tight_after_relative_action(idx))
+            self.assertAlmostEqual(risks[key]["area_ratio"], float(areas[idx]), places=5)
 
     def test_export_load_state_round_trip(self) -> None:
         env = SnakeEnv(board_size=15)
@@ -194,16 +196,19 @@ class TestSnakeEnv(unittest.TestCase):
         self.assertGreater(float(ratios[2]), 0.8)
 
         ppo_obs = env.get_ppo_signals()
-        self.assertEqual(len(PPO_SIGNAL_LABELS), 40)
+        self.assertEqual(len(PPO_SIGNAL_LABELS), 44)
         self.assertEqual(ppo_obs.shape, (len(PPO_SIGNAL_LABELS),))
         self.assertTrue(np.array_equal(ppo_obs[: len(GLOBAL_SIGNAL_LABELS)], dqn_obs))
         self.assertTrue(np.array_equal(ppo_obs[len(GLOBAL_SIGNAL_LABELS) : len(GLOBAL_SIGNAL_LABELS) + 3], ratios))
-        # Scale-invariant signals: fill_ratio, food_dist_norm, tail_dist_norm
-        fill_ratio, food_dist_norm, tail_dist_norm = ppo_obs[-3:]
+        # Scale-invariant signals + Gen-2 hunger_ratio + prev_action one-hot
+        fill_ratio, food_dist_norm, tail_dist_norm = ppo_obs[37:40]
         self.assertAlmostEqual(float(fill_ratio), 3.0 / 100.0, places=5)
         self.assertAlmostEqual(float(food_dist_norm), (7 + 3) / 18.0, places=5)
         self.assertAlmostEqual(float(tail_dist_norm), 2.0 / 18.0, places=5)
-        self.assertEqual(PPO_MAP_SIZE, 11)
+        self.assertEqual(float(ppo_obs[40]), 0.0)
+        self.assertTrue(np.allclose(ppo_obs[41:44], np.zeros(3, dtype=np.float32)))
+        self.assertEqual(PPO_MAP_SIZE, 19)
+        self.assertEqual(PPO_MAP_CHANNELS, 6)
 
     def test_numba_bfs_fused_consistency_across_boards(self) -> None:
         import random as _rnd
@@ -225,7 +230,7 @@ class TestSnakeEnv(unittest.TestCase):
                 base_sig = env.get_extra_signals().copy()
                 ego_sep = env.get_egocentric_map().copy()
 
-                self.assertEqual(ppo_sig.shape, (40,))
+                self.assertEqual(ppo_sig.shape, (44,))
                 self.assertEqual(ego_fused.shape, (PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_MAP_SIZE))
                 self.assertTrue(
                     np.allclose(ppo_sig[:34], base_sig, atol=1e-6),

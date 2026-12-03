@@ -700,8 +700,10 @@ def compute_signals_and_ego_numba(
                         has_safe_alt = False
                         for alt in range(3):
                             if alt != act and dng_arr[alt] == 0:
-                                has_safe_alt = True
-                                break
+                                alt_tb = tail_blocked_0 if alt == 0 else (tail_blocked_1 if alt == 1 else tail_blocked_2)
+                                if alt_tb < 0.5:
+                                    has_safe_alt = True
+                                    break
                         if has_safe_alt:
                             if act == 0:
                                 tc_0 = 1.0
@@ -1069,3 +1071,132 @@ def compute_batch_ppo_obs_numba(
                 out_ego_nhwc[b, r, c, 1] = tmp_ego[1, r, c]
                 out_ego_nhwc[b, r, c, 2] = tmp_ego[2, r, c]
                 out_ego_nhwc[b, r, c, 3] = tmp_ego[3, r, c]
+
+
+@njit(cache=True, nogil=True)
+def compute_batch_ppo_v2_obs_numba(
+    board_sizes: np.ndarray,
+    snakes_xy: np.ndarray,
+    snake_lens: np.ndarray,
+    dirs: np.ndarray,
+    foods_xy: np.ndarray,
+    steps_no_food: np.ndarray,
+    hunger_lims: np.ndarray,
+    tt_xy: np.ndarray,
+    tt_lens: np.ndarray,
+    rh_xy: np.ndarray,
+    rh_lens: np.ndarray,
+    prev_actions: np.ndarray,
+    win: int,
+    blk_buf: np.ndarray,
+    vis_buf: np.ndarray,
+    q_buf: np.ndarray,
+    par_buf: np.ndarray,
+    ttl_buf: np.ndarray,
+    reach_buf: np.ndarray,
+    tmp_sig: np.ndarray,
+    tmp_area: np.ndarray,
+    tmp_ego: np.ndarray,
+    out_sig: np.ndarray,
+    out_ego_nhwc: np.ndarray,
+) -> None:
+    """Пакетный расчёт 44 PPO-v2 сигналов и (B, win, win, 6) NHWC эго-карт (с tail_tip и revisit_heat)."""
+    batch_size = board_sizes.shape[0]
+    radius = win // 2
+    for b in range(batch_size):
+        n = int(board_sizes[b])
+        sl = int(snake_lens[b])
+        tl = int(tt_lens[b])
+        rl = int(rh_lens[b])
+        d = int(dirs[b])
+        fx = int(foods_xy[b, 0])
+        fy = int(foods_xy[b, 1])
+        snf = int(steps_no_food[b])
+        h_lim = float(hunger_lims[b])
+        if h_lim < 1.0:
+            h_lim = 1.0
+
+        s_view = snakes_xy[b, :sl, :]
+        t_view = tt_xy[b, :tl, :]
+        compute_signals_and_ego_numba(
+            n,
+            s_view,
+            d,
+            fx,
+            fy,
+            snf,
+            h_lim,
+            t_view,
+            win,
+            True,
+            blk_buf,
+            vis_buf,
+            q_buf,
+            par_buf,
+            ttl_buf,
+            reach_buf,
+            tmp_sig,
+            tmp_area,
+            tmp_ego,
+        )
+
+        for i in range(34):
+            out_sig[b, i] = tmp_sig[i]
+        out_sig[b, 34] = tmp_area[0]
+        out_sig[b, 35] = tmp_area[1]
+        out_sig[b, 36] = tmp_area[2]
+        bc = n * n
+        out_sig[b, 37] = np.float32(float(sl) / float(bc if bc > 1 else 1))
+        md = float(2 * (n - 1)) if n > 1 else 1.0
+        hx = int(s_view[0, 0])
+        hy = int(s_view[0, 1])
+        tx = int(s_view[sl - 1, 0])
+        ty = int(s_view[sl - 1, 1])
+        out_sig[b, 38] = np.float32(float(abs(fx - hx) + abs(fy - hy)) / md)
+        out_sig[b, 39] = np.float32(float(abs(tx - hx) + abs(ty - hy)) / md)
+
+        hr = float(snf) / h_lim
+        if hr > 1.5:
+            hr = 1.5
+        out_sig[b, 40] = np.float32(hr)
+
+        pa = int(prev_actions[b])
+        out_sig[b, 41] = np.float32(1.0 if pa == 0 else 0.0)
+        out_sig[b, 42] = np.float32(1.0 if pa == 1 else 0.0)
+        out_sig[b, 43] = np.float32(1.0 if pa == 2 else 0.0)
+
+        for r in range(win):
+            for c in range(win):
+                out_ego_nhwc[b, r, c, 0] = tmp_ego[0, r, c]
+                out_ego_nhwc[b, r, c, 1] = tmp_ego[1, r, c]
+                out_ego_nhwc[b, r, c, 2] = tmp_ego[2, r, c]
+                out_ego_nhwc[b, r, c, 3] = tmp_ego[3, r, c]
+                out_ego_nhwc[b, r, c, 4] = np.float32(0.0)
+                out_ego_nhwc[b, r, c, 5] = np.float32(0.0)
+
+        if d == 0:
+            dfx, dfy, drx, dry = 0, -1, 1, 0
+        elif d == 1:
+            dfx, dfy, drx, dry = 1, 0, 0, 1
+        elif d == 2:
+            dfx, dfy, drx, dry = 0, 1, -1, 0
+        else:
+            dfx, dfy, drx, dry = -1, 0, 0, -1
+
+        tdx = tx - hx
+        tdy = ty - hy
+        t_row = radius - (tdx * dfx + tdy * dfy)
+        t_col = radius + (tdx * drx + tdy * dry)
+        if 0 <= t_row < win and 0 <= t_col < win:
+            out_ego_nhwc[b, t_row, t_col, 4] = np.float32(1.0)
+
+        for hi in range(rl):
+            rx = int(rh_xy[b, hi, 0]) - hx
+            ry = int(rh_xy[b, hi, 1]) - hy
+            h_row = radius - (rx * dfx + ry * dfy)
+            h_col = radius + (rx * drx + ry * dry)
+            if 0 <= h_row < win and 0 <= h_col < win:
+                v = float(out_ego_nhwc[b, h_row, h_col, 5]) + 0.25
+                if v > 1.0:
+                    v = 1.0
+                out_ego_nhwc[b, h_row, h_col, 5] = np.float32(v)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from backend_config import (
     HIDDEN_LAYER_1,
     HIDDEN_LAYER_2,
@@ -9,8 +10,11 @@ from backend_config import (
     NETWORK_INPUT_ADAPTER_MODE,
     NETWORK_INPUT_WARN_ON_ADAPT,
     NETWORK_INPUT_PAD_VALUE,
+    PPO_CNN_RESBLOCKS,
+    PPO_CNN_STRIDE1,
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
+    PPO_GRU_DIM,
     PPO_HIDDEN_LAYER_1,
     PPO_HIDDEN_LAYER_2,
     PPO_MAP_CHANNELS,
@@ -328,4 +332,263 @@ class PPOMapNetwork(nn.Module):
             "critic_hidden2": critic_h2.squeeze(0),
             "output": logits.squeeze(0),
             "value": value.squeeze(0),
+        }
+
+
+class ResBlock2d(nn.Module):
+    """Остаточный 2D свёрточный блок для эгоцентричной карты PPO-v2."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        _ortho_init(self.conv1, gain=1.41421356237)
+        _ortho_init(self.conv2, gain=1.0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.relu(self.conv1(x))
+        out = self.conv2(out)
+        return F.relu(x + out)
+
+
+class PPORecurrentResNet(nn.Module):
+    """Gen-2 чистый 1-step Actor-Critic: ResNet CNN (channels_last) + LayerNorm/SiLU + residual GRU."""
+
+    def __init__(
+        self,
+        sig_dim: int = len(PPO_SIGNAL_LABELS),
+        *,
+        map_channels: int = PPO_MAP_CHANNELS,
+        map_size: int = PPO_MAP_SIZE,
+        base_ch: int = PPO_CONV1_CHANNELS,
+        out_ch: int | None = PPO_CONV2_CHANNELS,
+        map_feat: int | None = PPO_MAP_FEAT_SIZE,
+        gru_dim: int = PPO_GRU_DIM,
+        stride1: int = PPO_CNN_STRIDE1,
+        resblocks: int = PPO_CNN_RESBLOCKS,
+    ) -> None:
+        super().__init__()
+        self.sig_dim = int(sig_dim)
+        self.input_size = self.sig_dim
+        self.map_channels = int(map_channels)
+        self.map_size = int(map_size)
+        self.base_ch = int(base_ch)
+        self.out_ch = int(out_ch) if out_ch is not None else self.base_ch * 2
+        self.gru_dim = int(gru_dim)
+        self.hidden1_size = self.gru_dim
+        self.map_feat = int(map_feat) if map_feat is not None else self.gru_dim
+        self.stride1 = int(stride1)
+        self.resblocks = int(resblocks)
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(self.map_channels, self.base_ch, kernel_size=3, stride=self.stride1, padding=1),
+            nn.ReLU(),
+        )
+        self.block1: nn.Module = ResBlock2d(self.base_ch) if self.resblocks >= 1 else nn.Identity()
+        if self.stride1 == 2:
+            self.down1: nn.Module = nn.Identity()
+            self.block2: nn.Module = ResBlock2d(self.base_ch) if self.resblocks >= 2 else nn.Identity()
+            self.down2 = nn.Sequential(
+                nn.Conv2d(self.base_ch, self.out_ch, kernel_size=3, stride=2, padding=0),
+                nn.ReLU(),
+            )
+        else:
+            self.down1 = nn.Sequential(
+                nn.Conv2d(self.base_ch, self.out_ch, kernel_size=3, stride=2, padding=1),
+                nn.ReLU(),
+            )
+            self.block2 = ResBlock2d(self.out_ch) if self.resblocks >= 2 else nn.Identity()
+            self.down2 = nn.Sequential(
+                nn.Conv2d(self.out_ch, self.out_ch, kernel_size=3, stride=2, padding=0),
+                nn.ReLU(),
+            )
+
+        with torch.no_grad():
+            dummy = torch.zeros(1, self.map_channels, self.map_size, self.map_size)
+            flat_dim = int(self._conv_encode(dummy).shape[1])
+
+        self.map_proj = nn.Sequential(
+            nn.Linear(flat_dim, self.map_feat),
+            nn.LayerNorm(self.map_feat),
+            nn.SiLU(),
+        )
+        self.fuse = nn.Sequential(
+            nn.Linear(self.sig_dim + self.map_feat, self.gru_dim),
+            nn.LayerNorm(self.gru_dim),
+            nn.SiLU(),
+        )
+        self.gru = nn.GRU(self.gru_dim, self.gru_dim, num_layers=1, batch_first=False)
+
+        head_mid = max(32, self.gru_dim // 2)
+        self.hidden2_size = head_mid
+        self.actor = nn.Sequential(
+            nn.Linear(self.gru_dim, head_mid),
+            nn.SiLU(),
+            nn.Linear(head_mid, len(MODEL_ACTION_LABELS)),
+        )
+        self.critic = nn.Sequential(
+            nn.Linear(self.gru_dim, head_mid),
+            nn.SiLU(),
+            nn.Linear(head_mid, 1),
+        )
+
+        _ortho_init(self.stem[0], gain=1.41421356237)
+        if isinstance(self.down1, nn.Sequential):
+            _ortho_init(self.down1[0], gain=1.41421356237)
+        _ortho_init(self.down2[0], gain=1.41421356237)
+        _ortho_init(self.map_proj[0], gain=0.5)
+        _ortho_init(self.fuse[0], gain=1.0)
+        for name, param in self.gru.named_parameters():
+            if "weight" in name:
+                nn.init.orthogonal_(param, gain=1.0)
+            elif "bias" in name:
+                nn.init.zeros_(param)
+        _ortho_init(self.actor[0], gain=1.41421356237)
+        _ortho_init(self.actor[2], gain=0.01)
+        _ortho_init(self.critic[0], gain=1.41421356237)
+        _ortho_init(self.critic[2], gain=1.0)
+
+        for mod in (self.stem, self.block1, self.down1, self.block2, self.down2):
+            mod.to(memory_format=torch.channels_last)
+
+    def _conv_encode(self, map_nchw: torch.Tensor) -> torch.Tensor:
+        x = map_nchw.contiguous(memory_format=torch.channels_last)
+        x = self.stem(x)
+        x = self.block1(x)
+        x = self.down1(x)
+        x = self.block2(x)
+        x = self.down2(x)
+        return x.reshape(x.shape[0], -1)
+
+    def _fuse_batch(self, sig: torch.Tensor, map_nchw: torch.Tensor) -> torch.Tensor:
+        mf = self.map_proj(self._conv_encode(map_nchw))
+        return self.fuse(torch.cat([sig, mf], dim=-1))
+
+    def _prepare_pair(
+        self,
+        signals: torch.Tensor,
+        ego_map: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if signals.dim() == 1:
+            signals = signals.unsqueeze(0)
+        if signals.dim() != 2 or int(signals.shape[1]) != self.sig_dim:
+            raise ValueError(f"Expected signals shape (*, {self.sig_dim}), got {tuple(signals.shape)}")
+        target_dtype = self.fuse[0].weight.dtype
+        target_device = self.fuse[0].weight.device
+        if signals.device != target_device or signals.dtype != target_dtype:
+            signals = signals.to(device=target_device, dtype=target_dtype)
+        if ego_map is None:
+            ego_map = torch.zeros(
+                (signals.shape[0], self.map_channels, self.map_size, self.map_size),
+                dtype=target_dtype,
+                device=target_device,
+            )
+        else:
+            if ego_map.dim() == 3:
+                ego_map = ego_map.unsqueeze(0)
+            if (
+                ego_map.device != target_device
+                or ego_map.dtype != target_dtype
+                or not ego_map.is_contiguous(memory_format=torch.channels_last)
+            ):
+                ego_map = ego_map.to(device=target_device, dtype=target_dtype, memory_format=torch.channels_last)
+        return signals, ego_map
+
+    def forward_step(
+        self,
+        sig: torch.Tensor,
+        map_nchw: torch.Tensor,
+        h: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Одношаговый батч-инференс: sig (B, 44), map_nchw (B, C, H, W), h (1, B, G)."""
+        bsz = int(sig.shape[0])
+        if h is None:
+            h = torch.zeros(1, bsz, self.gru_dim, dtype=sig.dtype, device=sig.device)
+        fused = self._fuse_batch(sig, map_nchw)
+        gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        feat = gru_out.squeeze(0) + fused
+        logits = self.actor(feat)
+        values = self.critic(feat).squeeze(-1)
+        return logits, values, h_next
+
+    def forward_seq(
+        self,
+        sig_tb: torch.Tensor,
+        map_tb: torch.Tensor,
+        h0: torch.Tensor | None = None,
+        prev_dones_tb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Последовательный BPTT через C++ GRU с маскированием скрытого состояния на границах эпизодов."""
+        T, B = int(sig_tb.shape[0]), int(sig_tb.shape[1])
+        if h0 is None:
+            h = torch.zeros(1, B, self.gru_dim, dtype=sig_tb.dtype, device=sig_tb.device)
+        else:
+            h = h0
+
+        flat_sig = sig_tb.reshape(T * B, self.sig_dim)
+        flat_map = map_tb.reshape(T * B, self.map_channels, self.map_size, self.map_size)
+        fused = self._fuse_batch(flat_sig, flat_map).reshape(T, B, self.gru_dim)
+
+        if prev_dones_tb is None or not bool(prev_dones_tb.any().item()):
+            gru_out, h = self.gru(fused, h)
+        else:
+            reset_ts = torch.nonzero(prev_dones_tb.any(dim=1), as_tuple=False).flatten().tolist()
+            outs: list[torch.Tensor] = []
+            cur_t = 0
+            for rt in reset_ts:
+                if rt > cur_t:
+                    seg_out, h = self.gru(fused[cur_t:rt], h)
+                    outs.append(seg_out)
+                mask = (1.0 - prev_dones_tb[rt]).view(1, B, 1)
+                h = h * mask
+                cur_t = rt
+            if cur_t < T:
+                seg_out, h = self.gru(fused[cur_t:T], h)
+                outs.append(seg_out)
+            gru_out = torch.cat(outs, dim=0)
+
+        feat = (gru_out + fused).reshape(T * B, self.gru_dim)
+        logits = self.actor(feat).reshape(T, B, len(MODEL_ACTION_LABELS))
+        values = self.critic(feat).reshape(T, B)
+        return logits, values, h
+
+    def forward(
+        self,
+        signals: torch.Tensor,
+        ego_map: torch.Tensor | None = None,
+        h: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        sig_t, map_t = self._prepare_pair(signals, ego_map)
+        logits, values, _ = self.forward_step(sig_t, map_t, h)
+        return logits, values
+
+    def forward_with_activations(
+        self,
+        signals: torch.Tensor,
+        ego_map: torch.Tensor | None = None,
+        h: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        sig_t, map_t = self._prepare_pair(signals, ego_map)
+        bsz = int(sig_t.shape[0])
+        if h is None:
+            h = torch.zeros(1, bsz, self.gru_dim, dtype=sig_t.dtype, device=sig_t.device)
+        else:
+            h = h.to(device=sig_t.device, dtype=sig_t.dtype)
+        map_feat = self.map_proj(self._conv_encode(map_t))
+        fused = self.fuse(torch.cat([sig_t, map_feat], dim=-1))
+        gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        feat = gru_out.squeeze(0) + fused
+        actor_h2 = F.silu(self.actor[0](feat))
+        logits = self.actor[2](actor_h2)
+        critic_h2 = F.silu(self.critic[0](feat))
+        value = self.critic[2](critic_h2)
+        return {
+            "input": sig_t.squeeze(0),
+            "map_features": map_feat.squeeze(0),
+            "hidden1": feat.squeeze(0),
+            "hidden2": actor_h2.squeeze(0),
+            "critic_hidden2": critic_h2.squeeze(0),
+            "output": logits.squeeze(0),
+            "value": value.squeeze(0),
+            "h_next": h_next,
         }

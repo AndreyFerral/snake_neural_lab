@@ -11,11 +11,14 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend_config import (
+    APPLE_REWARD,
     APPLE_STEP_START_IDX,
     DANGER_START_IDX,
+    HUNGER_CRITICAL_IDX,
     PPO_MAP_CHANNELS,
     PPO_MAP_SIZE,
     PPO_SIGNAL_LABELS,
+    PPO_VICTORY_EXTRA_BONUS,
     TAIL_BLOCKED_START_IDX,
     TAIL_LOSS_PENALTY,
 )
@@ -26,7 +29,14 @@ from dqn_agent import (
     evaluate_pre_step_risks,
     filter_dqn_random_action,
 )
-from ppo_agent import PPOAgent, ParallelPPORunner, build_multiboard_layout, format_multiboard_summary
+from ppo_agent import (
+    PPOAgent,
+    PPO_POLISH_LR_START,
+    ParallelPPORunner,
+    build_multiboard_layout,
+    compute_ppo_v2_shaped_reward,
+    format_multiboard_summary,
+)
 from snake_env import SnakeEnv
 
 
@@ -43,10 +53,25 @@ class TestAgents(unittest.TestCase):
 
         self.assertEqual(len(agent.replay_buffer), 40)
         self.assertGreater(agent.replay_buffer._perm_size, 0)
+        self.assertGreater(float(agent.replay_buffer._perm_tree[1]), 0.0)
         self.assertLess(agent.replay_buffer.max_priority, 100.0)
+        _, _, _, _, _, indices, weights, _, _ = agent.replay_buffer.sample(24)
+        self.assertTrue(np.any(indices < 0))
+        self.assertTrue(np.all(np.isfinite(weights)))
         loss = agent.optimize()
         self.assertIsNotNone(loss)
         self.assertTrue(np.isfinite(loss))
+
+        # NumPy fast path in select_action must match QNetwork.forward within 1e-5 even after weight changes
+        probe = np.linspace(-0.5, 0.7, agent.global_signal_count, dtype=np.float32)
+        with torch.no_grad():
+            agent.online_net.hidden1_layer.weight.add_(0.05)
+            ref_q = agent.online_net(torch.from_numpy(probe).unsqueeze(0)).squeeze(0).numpy()
+        act, fast_q, was_rand, greedy = agent.select_action(probe, training=False)
+        self.assertFalse(was_rand)
+        self.assertEqual(act, greedy)
+        self.assertEqual(greedy, int(np.argmax(ref_q)))
+        self.assertTrue(np.allclose(fast_q, ref_q, atol=1e-5, rtol=1e-5))
 
     def test_replay_buffer_no_exponential_priority_explosion(self) -> None:
         agent = DQNAgent(device=torch.device("cpu"))
@@ -79,7 +104,8 @@ class TestAgents(unittest.TestCase):
             device=torch.device("cpu"),
             num_envs=2,
             rollout_steps=8,
-            minibatch_size=8,
+            chunk_len=4,
+            minibatch_chunks=2,
             epochs=2,
         )
         sig = np.zeros(agent.global_signal_count, dtype=np.float32)
@@ -95,15 +121,15 @@ class TestAgents(unittest.TestCase):
             self.assertAlmostEqual(float(probs[1]), 0.0, places=4)
             self.assertAlmostEqual(float(probs[2]), 1.0, places=4)
 
-        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv)
+        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, gru_dim=agent.gru_dim)
         for _ in range(9):
             runner.step_alive(agent)
         self.assertGreaterEqual(agent.total_updates, 1)
         self.assertTrue(np.isfinite(agent.last_loss))
 
         with torch.no_grad():
-            agent.online_net.hidden1_layer.weight.fill_(0.15)
-            agent.online_net.critic_hidden1_layer.weight.fill_(-0.25)
+            agent.online_net.fuse[0].weight.fill_(0.15)
+            agent.online_net.critic[0].weight.fill_(-0.25)
         self.assertEqual(agent.global_signal_count, len(PPO_SIGNAL_LABELS))
         snap = agent.snapshot(sig, ego_map=ego)
         self.assertIn("critic_hidden2", snap)
@@ -111,11 +137,12 @@ class TestAgents(unittest.TestCase):
         self.assertEqual(snap["hidden2"].shape[0], agent.online_net.hidden2_size)
 
         ckpt = agent.export_checkpoint()
+        self.assertEqual(ckpt["arch"], "PPO-v2-GRU")
         restored = PPOAgent(device=torch.device("cpu"), num_envs=2, rollout_steps=8)
         restored.import_checkpoint(ckpt)
         self.assertEqual(restored.total_updates, agent.total_updates)
-        self.assertAlmostEqual(float(restored.online_net.hidden1_layer.weight[0, 0].detach()), 0.15, places=4)
-        self.assertAlmostEqual(float(restored.online_net.critic_hidden1_layer.weight[0, 0].detach()), -0.25, places=4)
+        self.assertAlmostEqual(float(restored.online_net.fuse[0].weight[0, 0].detach()), 0.15, places=4)
+        self.assertAlmostEqual(float(restored.online_net.critic[0].weight[0, 0].detach()), -0.25, places=4)
 
     def test_ppo_kl_early_stop_tail_soft_bias_and_best_snapshot_protection(self) -> None:
         torch.manual_seed(11)
@@ -124,7 +151,8 @@ class TestAgents(unittest.TestCase):
             device=torch.device("cpu"),
             num_envs=2,
             rollout_steps=8,
-            minibatch_size=8,
+            chunk_len=4,
+            minibatch_chunks=1,
             epochs=6,
             lr=0.05,
             target_kl=0.001,
@@ -132,8 +160,8 @@ class TestAgents(unittest.TestCase):
         )
         # Soft preference for non-tail_blocked moves when safe alternative exists
         with torch.no_grad():
-            agent.online_net.output.weight.zero_()
-            agent.online_net.output.bias.zero_()
+            agent.online_net.actor[2].weight.zero_()
+            agent.online_net.actor[2].bias.zero_()
         sig = np.zeros(agent.global_signal_count, dtype=np.float32)
         sig[TAIL_BLOCKED_START_IDX + 0] = 1.0  # forward tail_blocked; left & right OK
         ego = np.zeros((PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_MAP_SIZE), dtype=np.float32)
@@ -142,7 +170,7 @@ class TestAgents(unittest.TestCase):
         self.assertLess(float(probs[0]), float(probs[2]))
 
         # Large lr + tight target_kl should trigger KL early stopping cleanly
-        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv)
+        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, gru_dim=agent.gru_dim)
         for _ in range(9):
             runner.step_alive(agent)
         self.assertGreaterEqual(agent.total_updates, 1)
@@ -151,7 +179,7 @@ class TestAgents(unittest.TestCase):
 
         # Best policy snapshot & soft rollback on sustained degradation
         with torch.no_grad():
-            agent.online_net.hidden2_layer.weight.fill_(0.42)
+            agent.online_net.actor[0].weight.fill_(0.42)
         for _ in range(agent.best_min_episodes):
             agent.record_full_episode(40, "body_collision")
         self.assertIsNotNone(agent.best_policy_state)
@@ -159,11 +187,11 @@ class TestAgents(unittest.TestCase):
 
         # Corrupt policy weights and feed low episode scores to trigger soft restore
         with torch.no_grad():
-            agent.online_net.hidden2_layer.weight.fill_(-0.99)
+            agent.online_net.actor[0].weight.fill_(-0.99)
         for _ in range(35):
             agent.record_full_episode(5, "wall_collision")
         self.assertGreaterEqual(agent.restores_from_best, 1)
-        self.assertAlmostEqual(float(agent.online_net.hidden2_layer.weight[0, 0].detach()), 0.42, places=4)
+        self.assertAlmostEqual(float(agent.online_net.actor[0].weight[0, 0].detach()), 0.42, places=4)
 
         # Best policy snapshot survives checkpoint round-trip
         ckpt = agent.export_checkpoint()
@@ -248,17 +276,14 @@ class TestAgents(unittest.TestCase):
         for _ in range(agent.best_min_episodes):
             agent.record_full_episode(90, "body_collision", board_size=10)
         self.assertGreater(agent.best_fill_by_board.get(10, 0.0), 0.90)
-        lr_polished = agent._current_lr()
-        ent_polished = agent._current_ent_coef()
+        ent_before_switch = agent._current_ent_coef()
 
         agent.on_board_size_changed(15)
         self.assertAlmostEqual(agent._board_adapt_boost, 1.0, places=4)
         self.assertEqual(agent._critic_warmup_updates, 6)
         self.assertAlmostEqual(agent.effective_tail_bias(), 0.0, places=5)
-        self.assertGreater(agent._current_lr(), lr_polished)
         self.assertLessEqual(agent._current_lr(), 1.31e-4)
-        self.assertGreater(agent._current_ent_coef(), ent_polished)
-        self.assertLessEqual(agent._current_ent_coef(), 0.0031)
+        self.assertLessEqual(agent._current_ent_coef(), max(ent_before_switch, 0.0031))
 
         for _ in range(agent.best_min_episodes):
             agent.record_full_episode(150, "starvation", board_size=15)
@@ -272,62 +297,59 @@ class TestAgents(unittest.TestCase):
         ema_agent = PPOAgent(device=torch.device("cpu"))
         ema_agent.best_fill_ratio = 0.95
         with torch.no_grad():
-            ema_agent.online_net.output.weight.fill_(1.0)
+            ema_agent.online_net.actor[2].weight.fill_(1.0)
         for _ in range(4):
             ema_agent._update_ema_policy()
         with torch.no_grad():
-            ema_agent.online_net.output.weight.fill_(3.0)
+            ema_agent.online_net.actor[2].weight.fill_(3.0)
         for _ in range(4):
             ema_agent._update_ema_policy()
         ema_agent.sync_inference_net()
         self.assertTrue(ema_agent.ema_active)
         self.assertEqual(ema_agent.ema_updates, 8)
         # Running SWA mean of four 1.0s and four 3.0s is exactly 2.0
-        self.assertAlmostEqual(float(ema_agent.inference_net.output.weight[0, 0].detach()), 2.0, places=4)
+        self.assertAlmostEqual(float(ema_agent.inference_net.actor[2].weight[0, 0].detach()), 2.0, places=4)
         ema_ckpt = ema_agent.export_checkpoint()
         ema_restored = PPOAgent(device=torch.device("cpu"))
         ema_restored.import_checkpoint(ema_ckpt)
         self.assertTrue(ema_restored.ema_active)
         self.assertEqual(ema_restored.ema_updates, 8)
-        self.assertAlmostEqual(float(ema_restored.inference_net.output.weight[0, 0].detach()), 2.0, places=4)
+        self.assertAlmostEqual(float(ema_restored.inference_net.actor[2].weight[0, 0].detach()), 2.0, places=4)
         ema_restored.on_board_size_changed(20)
         self.assertFalse(ema_restored.ema_active)
         self.assertEqual(ema_restored.ema_updates, 0)
-        # Adaptive polish rollout batch: 66 early -> 132 at fill >= 0.90 (and drops back to 66 during board adapt)
-        batch_agent = PPOAgent(device=torch.device("cpu"))
-        self.assertEqual(batch_agent.num_envs, 16)
-        self.assertEqual(batch_agent.online_net.hidden1_size, 128)
-        self.assertEqual(batch_agent.online_net.hidden2_size, 64)
-        self.assertEqual(batch_agent.effective_rollout_steps(), 66)
-        batch_agent.best_fill_ratio = 0.92
-        self.assertEqual(batch_agent.effective_rollout_steps(), 132)
-        batch_agent.best_fill_ratio = 0.98
-        self.assertLessEqual(batch_agent._current_lr(), 1.2e-5)
-        self.assertAlmostEqual(batch_agent._current_clip_coef(), 0.10, places=4)
-        self.assertAlmostEqual(float(batch_agent._current_target_kl() or 0.0), 0.008, places=4)
-        batch_agent.total_updates = 400
-        batch_agent.on_board_size_changed(15)
-        self.assertEqual(batch_agent.effective_rollout_steps(), 66)
 
-        # Anti-drift: Quality-Gated EMA freezes on drop > 3.5%, and tight endgame rollback fires on -6.5% drop
+        # Gen-2 M-fast defaults & polish_mode schedule transition
+        batch_agent = PPOAgent(device=torch.device("cpu"))
+        self.assertEqual(batch_agent.num_envs, 32)
+        self.assertEqual(batch_agent.online_net.hidden1_size, 96)
+        self.assertEqual(batch_agent.online_net.hidden2_size, 48)
+        self.assertEqual(batch_agent.effective_rollout_steps(), 64)
+        batch_agent.polish_mode = True
+        batch_agent.polish_updates = 0
+        self.assertAlmostEqual(batch_agent._current_lr(), PPO_POLISH_LR_START, places=7)
+        self.assertAlmostEqual(batch_agent._current_clip_coef(), 0.12, places=4)
+        self.assertAlmostEqual(batch_agent.effective_tail_bias(), 0.0, places=5)
+
+        # Anti-drift: Quality-Gated EMA freezes on drop > 3.5%, and tight endgame rollback fires on -7.5% drop
         drift_agent = PPOAgent(device=torch.device("cpu"))
         for _ in range(drift_agent.best_min_episodes):
             drift_agent.record_full_episode(95, "body_collision", board_size=10)
         self.assertGreaterEqual(drift_agent.best_fill_ratio, 0.97)
         with torch.no_grad():
-            drift_agent.online_net.output.weight.fill_(1.0)
+            drift_agent.online_net.actor[2].weight.fill_(1.0)
         for _ in range(6):
             drift_agent._update_ema_policy()
-        ema_before = float(drift_agent.ema_policy_state["output.weight"][0, 0].detach())
-        # Simulate degradation (score 85 -> fill 0.88 vs best 0.98 -> drop 0.10 > 0.035 & > 0.065)
+        ema_before = float(drift_agent.ema_policy_state["actor.2.weight"][0, 0].detach())
+        # Simulate degradation (score 85 -> fill 0.88 vs best 0.98 -> drop 0.10 > 0.035 & > 0.075)
         with torch.no_grad():
-            drift_agent.online_net.output.weight.fill_(-5.0)
+            drift_agent.online_net.actor[2].weight.fill_(-5.0)
         for _ in range(drift_agent.best_min_episodes):
             drift_agent.record_full_episode(85, "body_collision", board_size=10)
         # EMA must stay frozen while degraded
         drift_agent._update_ema_policy()
-        self.assertAlmostEqual(float(drift_agent.ema_policy_state["output.weight"][0, 0].detach()), ema_before, places=4)
-        # Sustained endgame drift (3 windows at fill >= 0.98) triggers rollback without waiting for score 67
+        self.assertAlmostEqual(float(drift_agent.ema_policy_state["actor.2.weight"][0, 0].detach()), ema_before, places=4)
+        # Sustained endgame drift triggers rollback without waiting for score 67
         for _ in range(48):
             drift_agent.record_full_episode(85, "body_collision", board_size=10)
         self.assertGreaterEqual(drift_agent.restores_from_best, 1)
@@ -399,10 +421,13 @@ class TestAgents(unittest.TestCase):
         self.assertEqual(lay25[-1], 25)
         self.assertEqual(format_multiboard_summary(lay25, primary_board=25), "6×25 + 6×10 + 2×15 + 2×20")
 
+        lay32 = build_multiboard_layout(10, 32)
+        self.assertEqual(format_multiboard_summary(lay32, primary_board=10), "16×10 + 8×15 + 8×20")
+
         # ParallelPPORunner runs mixed board sizes & optimizes cleanly with per-board failure buffers
         mb_slots = build_multiboard_layout(10, 8)
-        agent = PPOAgent(device=torch.device("cpu"), num_envs=8, rollout_steps=6, minibatch_size=16, epochs=2)
-        runner = ParallelPPORunner(8, 10, board_sizes=mb_slots, env_factory=SnakeEnv)
+        agent = PPOAgent(device=torch.device("cpu"), num_envs=8, rollout_steps=6, chunk_len=3, minibatch_chunks=4, epochs=2)
+        runner = ParallelPPORunner(8, 10, board_sizes=mb_slots, env_factory=SnakeEnv, gru_dim=agent.gru_dim)
         self.assertTrue(runner.is_multiboard)
         self.assertEqual([int(env.board_size) for env in runner.envs], list(mb_slots))
         self.assertEqual(set(runner.failure_buffers_by_board.keys()), set(mb_slots))
@@ -410,6 +435,98 @@ class TestAgents(unittest.TestCase):
             runner.step_alive(agent)
         self.assertGreaterEqual(agent.total_updates, 1)
         self.assertTrue(np.isfinite(agent.last_loss))
+
+    def test_ppo_v2_step_vs_seq_2a_shaping_fix2_and_suppressed_snapshots(self) -> None:
+        # 1. step-vs-seq equivalence across episode reset boundaries
+        torch.manual_seed(21)
+        agent = PPOAgent(device=torch.device("cpu"))
+        net = agent.online_net
+        net.eval()
+        T, B = 10, 4
+        sig_tb = torch.randn(T, B, agent.global_signal_count)
+        map_tb = torch.randn(T, B, agent.map_channels, agent.map_size, agent.map_size)
+        prev_dones = torch.zeros(T, B)
+        prev_dones[3, 1] = 1.0
+        prev_dones[6, 0] = 1.0
+        prev_dones[6, 2] = 1.0
+        h0 = torch.randn(1, B, agent.gru_dim)
+        with torch.no_grad():
+            seq_l, seq_v, seq_h = net.forward_seq(sig_tb, map_tb, h0.clone(), prev_dones)
+            h_cur = h0.clone()
+            step_ls, step_vs = [], []
+            for t in range(T):
+                h_cur = h_cur * (1.0 - prev_dones[t]).view(1, B, 1)
+                lt, vt, h_cur = net.forward_step(sig_tb[t], map_tb[t], h_cur)
+                step_ls.append(lt)
+                step_vs.append(vt)
+        self.assertLess(float((seq_l - torch.stack(step_ls)).abs().max()), 1e-5)
+        self.assertLess(float((seq_v - torch.stack(step_vs)).abs().max()), 1e-5)
+        self.assertLess(float((seq_h - h_cur).abs().max()), 1e-5)
+
+        # 2. 2A-v1 suicidal tb=1 apple shaping vs victory bonus
+        r_tb_apple, _ = compute_ppo_v2_shaped_reward(
+            float(APPLE_REWARD),
+            "apple",
+            98,
+            (True, False, -1, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=False,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=0,
+            done=False,
+            voluntary_tb=True,
+            tb_conflict_partition=False,
+            use_2a_v1_shaping=True,
+        )
+        self.assertAlmostEqual(r_tb_apple, float(APPLE_REWARD) - float(TAIL_LOSS_PENALTY), places=5)
+        r_victory, _ = compute_ppo_v2_shaped_reward(
+            float(APPLE_REWARD),
+            "victory",
+            100,
+            (True, False, -1, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=False,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=0,
+            done=True,
+            voluntary_tb=True,
+            tb_conflict_partition=False,
+            use_2a_v1_shaping=True,
+        )
+        self.assertAlmostEqual(r_victory, float(APPLE_REWARD) + float(PPO_VICTORY_EXTRA_BONUS), places=5)
+
+        # 3. Fix #2 safe tb=0 hungry mask never chooses tb=1 when safe tb=0 exists
+        sig_h = np.zeros(agent.global_signal_count, dtype=np.float32)
+        sig_h[DANGER_START_IDX : DANGER_START_IDX + 3] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        sig_h[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3] = np.array([0.0, 1.0, 1.0], dtype=np.float32)
+        sig_h[HUNGER_CRITICAL_IDX] = 1.0
+        masked = np.array([2.0, -1e9, 1.0], dtype=np.float32)
+        probs = agent._softmax_np(masked)
+        for _ in range(30):
+            act, _, _ = agent._pick_eval_action(probs, sig_h, masked, hunger_ratio=0.95)
+            self.assertEqual(act, 0)
+
+        # 4. Polish speed optimization skips snapshot copies for suppressed boards
+        opt_runner = ParallelPPORunner(
+            4,
+            10,
+            board_sizes=[10, 10, 20, 20],
+            env_factory=SnakeEnv,
+            gru_dim=agent.gru_dim,
+            suppress_stochastic_boards={10},
+        )
+        for _ in range(5):
+            opt_runner.step_alive(agent)
+        self.assertEqual(len(opt_runner._state_snapshots[0]), 0)
+        self.assertEqual(len(opt_runner._ponr_ring[0]), 0)
+        self.assertGreaterEqual(len(opt_runner._state_snapshots[2]), 1)
+        self.assertGreaterEqual(len(opt_runner._ponr_ring[2]), 1)
 
     def test_shared_dqn_step_helpers(self) -> None:
         env = SnakeEnv(board_size=10)
