@@ -650,25 +650,79 @@ class TestWebBackendAndApi(unittest.TestCase):
 
                     packed = backend._pack_aux_stats()
                     self.assertIn("bhist", packed)
+                    self.assertNotIn("hist", packed)
+                    self.assertNotIn("rt", packed)
+                    self.assertNotIn("ds", packed)
+                    self.assertIn("d", packed)
+                    self.assertIsInstance(packed["d"]["r"], str)
+                    self.assertEqual(packed["d"]["r"], "wv")
+                    self.assertEqual(packed["d"]["a"], {"w": 1, "v": 1})
                     self.assertIn("10", packed["bhist"])
                     self.assertIn("15", packed["bhist"])
                     self.assertIn("20", packed["bhist"])
+                    self.assertEqual(len(packed["bhist"]["10"][0]), 4)
 
                     backend._reset_aux_stats()
                     backend._unpack_aux_stats(packed)
                     self.assertEqual([h.score for h in backend.board_histories[10]], [90, 97])
                     self.assertEqual([h.score for h in backend.board_histories[15]], [210])
                     self.assertEqual([h.score for h in backend.board_histories[20]], [350])
+                    self.assertEqual(list(backend.decision_stats["deaths"]["recent"]), ["wall_collision", "victory"])
 
-                    # Legacy stats without "bhist" should migrate 10x10 victory history to board 10, not current board 20
+                    # Legacy v1 stats on disk should auto-migrate once to v2 (inferring board 10 for legacy hist)
                     self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 20})["ok"])
-                    legacy_payload = dict(packed)
-                    legacy_payload.pop("bhist", None)
-                    legacy_payload["hist"] = list(packed["bhist"]["10"])
-                    backend._unpack_aux_stats(legacy_payload)
+                    legacy_v1_store = {
+                        "models": {
+                            "snake_dqn": {
+                                "ep": 4,
+                                "bs": 97,
+                                "bbs": {"10": 97, "20": 0},
+                                "fit": -0.123456,
+                                "hist": [
+                                    [1, 90, 300, "w", -0.25, 310.456, 0.1, 0.25, 90],
+                                    [2, 97, 340, "v", -0.12, 420.789, 0.05, 0.12, 97],
+                                ],
+                                "ds": {
+                                    "c": {"a": {"Вперед": 10}, "r": ["^"]},
+                                    "s": {"a": {"step": 5}, "r": ["s"]},
+                                    "d": {"a": {"wall_collision": 1, "victory": 1, "body_collision": 0}, "r": ["w", "v"]},
+                                },
+                                "ag": {
+                                    "epsilon": 0.123456,
+                                    "total_updates": 42,
+                                    "last_loss": 0.054321,
+                                    "best_score": 97,
+                                    "best_fitness": 12.3456,
+                                    "last_fitness": 9.8765,
+                                },
+                                "rt": {"game": {"board_size": 10, "snake": [[0, 0]]}, "speed": 5},
+                            }
+                        }
+                    }
+                    web_backend.AUX_STATS_PATH.write_text(json.dumps(legacy_v1_store), encoding="utf-8")
+                    migrated_store = web_backend.load_aux_stats_store()
+                    self.assertEqual(migrated_store.get("v"), web_backend.runtime_storage_version if hasattr(web_backend, "runtime_storage_version") else 2)
+                    disk_migrated = json.loads(web_backend.AUX_STATS_PATH.read_text(encoding="utf-8"))
+                    self.assertEqual(disk_migrated.get("v"), 2)
+                    m_dqn = disk_migrated["models"]["snake_dqn"]
+                    self.assertNotIn("hist", m_dqn)
+                    self.assertNotIn("rt", m_dqn)
+                    self.assertNotIn("ds", m_dqn)
+                    self.assertEqual(m_dqn["bbs"], {"10": 97})
+                    self.assertIn("10", m_dqn["bhist"])
+                    self.assertEqual(len(m_dqn["bhist"]["10"][0]), 4)
+                    self.assertEqual(m_dqn["d"], {"a": {"w": 1, "v": 1}, "r": "wv"})
+                    self.assertEqual(m_dqn["ag"], {"eps": 0.1235, "u": 42, "l": 0.0543, "bs": 97, "lf": 9.877, "bf": 12.346})
+
+                    backend._reset_aux_stats()
+                    backend._unpack_aux_stats(m_dqn)
                     self.assertEqual([h.score for h in backend.board_histories.get(10, [])], [90, 97])
                     self.assertEqual(backend.board_histories.get(20, []), [])
                     self.assertEqual(backend.history, [])
+                    self.assertEqual(backend.decision_stats["deaths"]["all"].get("victory"), 1)
+                    self.assertEqual(list(backend.decision_stats["deaths"]["recent"]), ["wall_collision", "victory"])
+                    self.assertAlmostEqual(backend.agent.epsilon, 0.1235, places=4)
+                    self.assertEqual(backend.agent.total_updates, 42)
                 finally:
                     backend.shutdown(fast=False)
             finally:

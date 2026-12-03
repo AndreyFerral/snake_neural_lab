@@ -19,6 +19,7 @@ from contextlib import contextmanager, nullcontext
 import ctypes
 import gc
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -127,14 +128,10 @@ from runtime_storage import (
 from snake_env import SnakeEnv, relative_to_absolute
 from smart_agent import SmartH5Agent, latest_smart_model_path, smart_model_candidates
 from telemetry import (
-    CHOICE_TO_SYMBOL,
     DEATH_TO_SYMBOL,
     SMART_SIGNAL_LABELS,
     SMART_SIGNAL_SHORT_LABELS,
-    STEP_TO_SYMBOL,
-    SYMBOL_TO_CHOICE,
     SYMBOL_TO_DEATH,
-    SYMBOL_TO_STEP,
     AgentSlot,
     EpisodeStats,
     average_score_window,
@@ -581,20 +578,15 @@ class SnakeWebBackend:
 
     @staticmethod
     def _pack_history_items(items: list[EpisodeStats]) -> list[list[Any]]:
-        return [
-            [
-                i.episode,
-                i.score,
-                i.steps,
-                DEATH_TO_SYMBOL.get(i.reason, i.reason),
-                round(i.fitness, 3),
-                round(i.reward, 3),
-                round(i.mutation, 4),
-                round(i.loss, 4),
-                i.best_score,
-            ]
-            for i in items
-        ]
+        packed: list[list[Any]] = []
+        for i in items:
+            reward_r = round(i.reward, 1)
+            loss_r = round(i.loss, 4)
+            row: list[Any] = [i.episode, i.score, reward_r, loss_r]
+            if abs(i.fitness + loss_r) > 1e-3:
+                row.append(round(i.fitness, 3))
+            packed.append(row)
+        return packed
 
     @staticmethod
     def _unpack_history_items(raw_items: Any) -> list[EpisodeStats]:
@@ -603,37 +595,27 @@ class SnakeWebBackend:
         unpacked: list[EpisodeStats] = []
         for item in raw_items:
             try:
-                if not (isinstance(item, list) and len(item) >= 9):
+                if not (isinstance(item, list) and len(item) >= 4):
                     continue
+                reward = float(item[2])
+                loss = float(item[3])
+                fitness = float(item[4]) if len(item) >= 5 else -loss
                 unpacked.append(EpisodeStats(
                     episode=int(item[0]),
                     score=int(item[1]),
-                    reward=float(item[5]),
-                    mutation=float(item[6]),
-                    fitness=float(item[4]),
-                    steps=int(item[2]),
-                    best_score=int(item[8]),
-                    reason=SYMBOL_TO_DEATH.get(str(item[3]), str(item[3])),
-                    loss=float(item[7]),
+                    reward=reward,
+                    mutation=0.0,
+                    fitness=fitness,
+                    steps=0,
+                    best_score=0,
+                    reason="",
+                    loss=loss,
                 ))
             except (KeyError, TypeError, ValueError, IndexError):
                 continue
         if len(unpacked) > HISTORY_LIMIT:
             unpacked = unpacked[-HISTORY_LIMIT:]
         return unpacked
-
-    def _infer_legacy_history_board(self, items: list[EpisodeStats]) -> int:
-        for item in reversed(items):
-            if item.reason == "victory":
-                for bs in BOARD_SIZES:
-                    if item.score == bs * bs - 3:
-                        return int(bs)
-        current_board = int(self.game.board_size)
-        if items and items[-1].best_score > 0 and self.board_best_scores.get(current_board, 0) != items[-1].best_score:
-            matches = [bs for bs, best in self.board_best_scores.items() if best == items[-1].best_score]
-            if len(matches) == 1:
-                return int(matches[0])
-        return current_board
 
     def _ensure_runtime_consistency(self) -> None:
         expected_state_size = self._expected_state_size()
@@ -1637,128 +1619,94 @@ class SnakeWebBackend:
         return True
 
     def _agent_state_payload(self) -> dict[str, Any]:
-        raw_best_fitness = float(getattr(self.agent, "best_fitness", float("-inf")))
-        safe_best_fitness = raw_best_fitness if np.isfinite(raw_best_fitness) else None
         if self.agent_kind == "ppo":
             return {
-                "total_updates": int(getattr(self.agent, "total_updates", 0)),
-                "last_loss": float(getattr(self.agent, "last_loss", 0.0)),
-                "last_policy_loss": float(getattr(self.agent, "last_policy_loss", 0.0)),
-                "last_value_loss": float(getattr(self.agent, "last_value_loss", 0.0)),
-                "last_entropy": float(getattr(self.agent, "last_entropy", 0.0)),
-                "last_value": float(getattr(self.agent, "last_value", 0.0)),
-                "last_approx_kl": float(getattr(self.agent, "last_approx_kl", 0.0)),
-                "best_avg_score": float(getattr(self.agent, "best_avg_score", 0.0)),
-                "best_fill_ratio": float(getattr(self.agent, "best_fill_ratio", 0.0)),
-                "effective_tail_bias": float(self.agent.effective_tail_bias()) if isinstance(self.agent, PPOAgent) else 0.0,
+                "u": int(getattr(self.agent, "total_updates", 0)),
+                "l": round(float(getattr(self.agent, "last_loss", 0.0)), 4),
+                "pl": round(float(getattr(self.agent, "last_policy_loss", 0.0)), 4),
+                "vl": round(float(getattr(self.agent, "last_value_loss", 0.0)), 4),
+                "e": round(float(getattr(self.agent, "last_entropy", 0.0)), 4),
+                "v": round(float(getattr(self.agent, "last_value", 0.0)), 3),
+                "kl": round(float(getattr(self.agent, "last_approx_kl", 0.0)), 6),
+                "bas": round(float(getattr(self.agent, "best_avg_score", 0.0)), 2),
+                "bfr": round(float(getattr(self.agent, "best_fill_ratio", 0.0)), 4),
             }
-        return {
-            "epsilon": float(getattr(self.agent, "epsilon", 1.0)),
-            "total_updates": int(getattr(self.agent, "total_updates", 0)),
-            "last_loss": float(getattr(self.agent, "last_loss", 0.0)),
-            "best_score": int(getattr(self.agent, "best_score", 0)),
-            "best_fitness": safe_best_fitness,
-            "last_fitness": float(getattr(self.agent, "last_fitness", 0.0)),
+        raw_best_fitness = float(getattr(self.agent, "best_fitness", float("-inf")))
+        payload: dict[str, Any] = {
+            "eps": round(float(getattr(self.agent, "epsilon", 1.0)), 4),
+            "u": int(getattr(self.agent, "total_updates", 0)),
+            "l": round(float(getattr(self.agent, "last_loss", 0.0)), 4),
+            "bs": int(getattr(self.agent, "best_score", 0)),
+            "lf": round(float(getattr(self.agent, "last_fitness", 0.0)), 3),
         }
-
-    def _runtime_payload(self) -> dict[str, Any]:
-        return {
-            "game": self.game.export_state(),
-            "running": bool(self.running),
-            "mode": str(self.mode),
-            "speed": int(self.speed),
-            "speed_preset_version": SPEED_PRESET_VERSION,
-            "live_reward": float(self.live_reward),
-            "episode_reward": float(self.episode_reward),
-            "last_action": int(self.last_action),
-            "last_action_random": bool(self.last_action_random),
-            "last_greedy_action": int(self.last_greedy_action),
-            "last_reason": str(self.last_reason),
-            "last_outcome_reason": str(self.last_outcome_reason),
-            "last_penalty_reasons": list(self.last_penalty_reasons),
-        }
+        if math.isfinite(raw_best_fitness):
+            payload["bf"] = round(raw_best_fitness, 3)
+        return payload
 
     def _load_agent_state_payload(self, payload: dict[str, Any] | None) -> None:
         payload = payload if isinstance(payload, dict) else {}
         if self.agent_kind == "ppo":
-            self.agent.total_updates = int(payload.get("total_updates", getattr(self.agent, "total_updates", 0)))
-            self.agent.last_loss = float(payload.get("last_loss", getattr(self.agent, "last_loss", 0.0)))
-            self.agent.last_policy_loss = float(payload.get("last_policy_loss", getattr(self.agent, "last_policy_loss", 0.0)))
-            self.agent.last_value_loss = float(payload.get("last_value_loss", getattr(self.agent, "last_value_loss", 0.0)))
-            self.agent.last_entropy = float(payload.get("last_entropy", getattr(self.agent, "last_entropy", 0.0)))
-            self.agent.last_value = float(payload.get("last_value", getattr(self.agent, "last_value", 0.0)))
-            self.agent.last_approx_kl = float(payload.get("last_approx_kl", getattr(self.agent, "last_approx_kl", 0.0)))
+            self.agent.total_updates = int(payload.get("u", getattr(self.agent, "total_updates", 0)))
+            self.agent.last_loss = float(payload.get("l", getattr(self.agent, "last_loss", 0.0)))
+            self.agent.last_policy_loss = float(payload.get("pl", getattr(self.agent, "last_policy_loss", 0.0)))
+            self.agent.last_value_loss = float(payload.get("vl", getattr(self.agent, "last_value_loss", 0.0)))
+            self.agent.last_entropy = float(payload.get("e", getattr(self.agent, "last_entropy", 0.0)))
+            self.agent.last_value = float(payload.get("v", getattr(self.agent, "last_value", 0.0)))
+            self.agent.last_approx_kl = float(payload.get("kl", getattr(self.agent, "last_approx_kl", 0.0)))
             self.agent.best_avg_score = max(
                 float(getattr(self.agent, "best_avg_score", 0.0)),
-                float(payload.get("best_avg_score", 0.0) or 0.0),
+                float(payload.get("bas", 0.0) or 0.0),
             )
             self.agent.best_fill_ratio = max(
                 float(getattr(self.agent, "best_fill_ratio", 0.0)),
-                float(payload.get("best_fill_ratio", 0.0) or 0.0),
+                float(payload.get("bfr", 0.0) or 0.0),
             )
             return
-        raw_best_fitness = payload.get("best_fitness")
+        raw_best_fitness = payload.get("bf")
         loaded_best_fitness = float("-inf") if raw_best_fitness is None else float(raw_best_fitness)
-        self.agent.epsilon = float(payload.get("epsilon", getattr(self.agent, "epsilon", 1.0)))
-        self.agent.total_updates = int(payload.get("total_updates", getattr(self.agent, "total_updates", 0)))
-        self.agent.last_loss = float(payload.get("last_loss", getattr(self.agent, "last_loss", 0.0)))
-        self.agent.best_score = int(payload.get("best_score", getattr(self.agent, "best_score", 0)))
+        self.agent.epsilon = float(payload.get("eps", getattr(self.agent, "epsilon", 1.0)))
+        self.agent.total_updates = int(payload.get("u", getattr(self.agent, "total_updates", 0)))
+        self.agent.last_loss = float(payload.get("l", getattr(self.agent, "last_loss", 0.0)))
+        self.agent.best_score = int(payload.get("bs", getattr(self.agent, "best_score", 0)))
         self.agent.best_fitness = loaded_best_fitness
-        self.agent.last_fitness = float(payload.get("last_fitness", getattr(self.agent, "last_fitness", 0.0)))
-
-    def _load_runtime_payload(self, payload: dict[str, Any] | None) -> None:
-        payload = payload if isinstance(payload, dict) else {}
-        game_payload = payload.get("game")
-        if isinstance(game_payload, dict):
-            self.last_state = self.game.load_state(game_payload)
-            self.last_state = self._current_observation()
-        self.running = bool(payload.get("running", self.running))
-        self.training = False
-        loaded_mode = str(payload.get("mode", self.mode))
-        self.mode = "smart" if (loaded_mode == "smart" and self.smart_agent.loaded) else "ai"
-        try:
-            preset_ver = int(payload.get("speed_preset_version", 1) or 1)
-        except (TypeError, ValueError):
-            preset_ver = 1
-        self.speed = coerce_speed_preset(
-            payload.get("speed", self.speed),
-            legacy=(preset_ver < SPEED_PRESET_VERSION),
-        )
-        self.live_reward = float(payload.get("live_reward", 0.0))
-        self.episode_reward = float(payload.get("episode_reward", 0.0))
-        self.last_action = int(payload.get("last_action", 0))
-        self.last_action_random = bool(payload.get("last_action_random", False))
-        self.last_greedy_action = int(payload.get("last_greedy_action", self.last_action))
-        self.last_reason = str(payload.get("last_reason", "new_game"))
-        self.last_outcome_reason = str(payload.get("last_outcome_reason", "new_game"))
-        penalty_reasons = payload.get("last_penalty_reasons", [])
-        self.last_penalty_reasons = [str(item) for item in penalty_reasons] if isinstance(penalty_reasons, list) else []
+        self.agent.last_fitness = float(payload.get("lf", getattr(self.agent, "last_fitness", 0.0)))
 
     # =========================================================================
-    # ОПТИМИЗИРОВАННАЯ СЕРИАЛИЗАЦИЯ СТАТИСТИКИ (КОМПАКТНЫЙ JSON)
+    # ОПТИМИЗИРОВАННАЯ СЕРИАЛИЗАЦИЯ СТАТИСТИКИ (КОМПАКТНЫЙ JSON v2)
     # =========================================================================
     def _pack_aux_stats(self) -> dict[str, Any]:
         self._sync_board_history()
-        packed_choices = [CHOICE_TO_SYMBOL.get(x, x) for x in self.decision_stats["choices"]["recent"]]
-        packed_steps = [STEP_TO_SYMBOL.get(x, x) for x in self.decision_stats["steps"]["recent"]]
-        packed_deaths = [DEATH_TO_SYMBOL.get(x, x) for x in self.decision_stats["deaths"]["recent"]]
-        
-        packed_stats = {
-            "ep": self.episode_counter,
-            "bs": self.best_score,
-            "bbs": {str(k): v for k, v in self.board_best_scores.items()},
-            "fit": round(self.fitness_ema, 3),
-            "mb": bool(self.ppo_multiboard),
-            "hist": self._pack_history_items(self.history),
-            "bhist": {str(k): self._pack_history_items(v) for k, v in self.board_histories.items() if v},
-            "ds": {
-                "c": {"a": self.decision_stats["choices"]["all"], "r": packed_choices},
-                "s": {"a": self.decision_stats["steps"]["all"], "r": packed_steps},
-                "d": {"a": self.decision_stats["deaths"]["all"], "r": packed_deaths},
-            },
-            "ag": self._agent_state_payload(),
-            "rt": self._runtime_payload(),
+        bbs_packed = {str(k): int(v) for k, v in self.board_best_scores.items() if int(v) > 0}
+        bhist_packed = {str(k): self._pack_history_items(v) for k, v in self.board_histories.items() if v}
+
+        deaths_all = {
+            DEATH_TO_SYMBOL.get(str(k), str(k)): int(v)
+            for k, v in self.decision_stats["deaths"]["all"].items()
+            if int(v) > 0
         }
+        deaths_recent = "".join(
+            DEATH_TO_SYMBOL[x]
+            for x in self.decision_stats["deaths"]["recent"]
+            if x in DEATH_TO_SYMBOL
+        )
+
+        packed_stats: dict[str, Any] = {
+            "ep": int(self.episode_counter),
+            "bs": int(self.best_score),
+            "bbs": bbs_packed,
+            "fit": round(float(self.fitness_ema), 3),
+        }
+        if self.agent_kind == "ppo":
+            packed_stats["mb"] = bool(self.ppo_multiboard)
+        if bhist_packed:
+            packed_stats["bhist"] = bhist_packed
+        if deaths_all or deaths_recent:
+            packed_stats["d"] = {"a": deaths_all, "r": deaths_recent}
+
+        ag_payload = self._agent_state_payload()
+        if ag_payload:
+            packed_stats["ag"] = ag_payload
+
         if self.board_eval_results:
             fresh_ev = {
                 str(k): dict(v)
@@ -1769,19 +1717,17 @@ class SnakeWebBackend:
                 packed_stats["ev"] = fresh_ev
         return packed_stats
 
-    def _unpack_aux_stats(self, payload: dict[str, Any], *, include_runtime: bool = False) -> None:
+    def _unpack_aux_stats(self, payload: dict[str, Any] | None) -> None:
         if not isinstance(payload, dict):
             return
-        if include_runtime:
-            self._load_runtime_payload(payload.get("rt"))
         self._load_agent_state_payload(payload.get("ag"))
-        
+
         self.episode_counter = int(payload.get("ep", 0))
         self.best_score = int(payload.get("bs", 0))
         self.fitness_ema = float(payload.get("fit", 0.0))
         if self.agent_kind == "ppo" and "mb" in payload:
             self.ppo_multiboard = bool(payload.get("mb", True))
-        
+
         self.board_best_scores = {}
         bbs = payload.get("bbs", {})
         if isinstance(bbs, dict):
@@ -1792,7 +1738,7 @@ class SnakeWebBackend:
                         self.board_best_scores[board_size] = int(value)
                 except (TypeError, ValueError):
                     continue
-        
+
         if not self.board_best_scores:
             self.board_best_scores[int(self.game.board_size)] = self.best_score
         else:
@@ -1801,7 +1747,7 @@ class SnakeWebBackend:
                 int(self.board_best_scores.get(current_board_size, 0)), self.best_score
             )
         self._select_board_best_score()
-        
+
         self.board_histories = {}
         bhist = payload.get("bhist", {})
         if isinstance(bhist, dict):
@@ -1816,36 +1762,27 @@ class SnakeWebBackend:
                 if unpacked:
                     self.board_histories[board_size] = unpacked
 
-        if not self.board_histories:
-            legacy_items = self._unpack_history_items(payload.get("hist", []))
-            if legacy_items:
-                target_board = self._infer_legacy_history_board(legacy_items)
-                self.board_histories[target_board] = legacy_items
-
         self._select_board_history()
 
-        ds = payload.get("ds", {})
         self._reset_decision_stats()
-        if isinstance(ds, dict):
-            for section, code, symbol_map in [
-                ("choices", "c", SYMBOL_TO_CHOICE),
-                ("steps", "s", SYMBOL_TO_STEP),
-                ("deaths", "d", SYMBOL_TO_DEATH)
-            ]:
-                section_payload = ds.get(code, {})
-                if not isinstance(section_payload, dict):
-                    continue
-                bucket = self.decision_stats[section]
-                all_payload = section_payload.get("a", {})
-                if isinstance(all_payload, dict):
-                    for key, value in all_payload.items():
-                        bucket["all"][str(key)] = int(value)
-                recent_payload = section_payload.get("r", [])
-                if isinstance(recent_payload, list):
-                    bucket["recent"] = deque(
-                        (symbol_map.get(str(i), str(i)) for i in recent_payload[-DECISION_STATS_WINDOW:]),
-                        maxlen=DECISION_STATS_WINDOW
-                    )
+        d_payload = payload.get("d", {})
+        if isinstance(d_payload, dict):
+            bucket = self.decision_stats["deaths"]
+            all_payload = d_payload.get("a", {})
+            if isinstance(all_payload, dict):
+                for key, value in all_payload.items():
+                    reason_name = SYMBOL_TO_DEATH.get(str(key), str(key))
+                    bucket["all"][reason_name] = bucket["all"].get(reason_name, 0) + int(value)
+            recent_payload = d_payload.get("r", "")
+            if isinstance(recent_payload, str):
+                bucket["recent"] = deque(
+                    (
+                        SYMBOL_TO_DEATH[ch]
+                        for ch in recent_payload[-DECISION_STATS_WINDOW:]
+                        if ch in SYMBOL_TO_DEATH
+                    ),
+                    maxlen=DECISION_STATS_WINDOW,
+                )
 
         # Выравниваем счётчик эпизодов с суммой зафиксированных итогов, чтобы не было исторического расхождения
         deaths_total = sum(int(v) for v in self.decision_stats["deaths"]["all"].values())
@@ -1874,8 +1811,8 @@ class SnakeWebBackend:
     def _aux_stats_payload(self) -> dict[str, Any]:
         return self._pack_aux_stats()
 
-    def _load_aux_stats_payload(self, payload: dict[str, Any] | None, *, include_runtime: bool = False) -> None:
-        self._unpack_aux_stats(payload, include_runtime=include_runtime)
+    def _load_aux_stats_payload(self, payload: dict[str, Any] | None) -> None:
+        self._unpack_aux_stats(payload)
     # =========================================================================
 
     def _is_eval_entry_fresh(self, entry: dict[str, Any] | None) -> bool:
@@ -2173,7 +2110,7 @@ class SnakeWebBackend:
                     stats_payload = stats_models.get(model_stats_key(self.agent_kind))
             
             if isinstance(stats_payload, dict):
-                self._load_aux_stats_payload(stats_payload, include_runtime=True)
+                self._load_aux_stats_payload(stats_payload)
             else:
                 self._reset_aux_stats()
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -11,7 +12,10 @@ try:
 except ImportError:
     orjson = None  # type: ignore[assignment]
 
-from backend_config import PERF_LOG_MAX_BYTES
+from backend_config import BOARD_SIZES, DECISION_STATS_WINDOW, HISTORY_LIMIT, PERF_LOG_MAX_BYTES
+from telemetry import DEATH_TO_SYMBOL, SYMBOL_TO_DEATH
+
+AUX_STATS_SCHEMA_VERSION = 2
 
 _AUX_STATS_RAW_CACHE: dict[str, tuple[int, int, bytes]] = {}
 
@@ -178,8 +182,257 @@ def prune_model_stats_store(models: dict[str, Any], *, keep_keys: set[str], smar
             models.pop(key, None)
 
 
+def _convert_history_item_to_v2(item: Any) -> list[Any] | None:
+    if not isinstance(item, list):
+        return None
+    try:
+        if len(item) >= 9:
+            ep = int(item[0])
+            score = int(item[1])
+            fitness = float(item[4])
+            reward = float(item[5])
+            loss = float(item[7])
+        elif len(item) >= 4:
+            ep = int(item[0])
+            score = int(item[1])
+            reward = float(item[2])
+            loss = float(item[3])
+            fitness = float(item[4]) if len(item) >= 5 else -loss
+        else:
+            return None
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (math.isfinite(reward) and math.isfinite(loss) and math.isfinite(fitness)):
+        return None
+    reward_r = round(reward, 1)
+    loss_r = round(loss, 4)
+    row: list[Any] = [ep, score, reward_r, loss_r]
+    if abs(fitness + loss_r) > 1e-3:
+        row.append(round(fitness, 3))
+    return row
+
+
+def _infer_legacy_board(raw_hist: list[Any], bbs: dict[str, int]) -> int:
+    for item in reversed(raw_hist):
+        if isinstance(item, list) and len(item) >= 9:
+            reason = str(item[3])
+            if reason in {"v", "victory"}:
+                try:
+                    score = int(item[1])
+                except (TypeError, ValueError):
+                    continue
+                for bs in BOARD_SIZES:
+                    if score == bs * bs - 3:
+                        return int(bs)
+    if raw_hist and isinstance(raw_hist[-1], list) and len(raw_hist[-1]) >= 9:
+        try:
+            best_score = int(raw_hist[-1][8])
+        except (TypeError, ValueError):
+            best_score = 0
+        if best_score > 0:
+            matches = [int(k) for k, v in bbs.items() if int(v) == best_score]
+            if len(matches) == 1:
+                return int(matches[0])
+    return 10
+
+
+def _migrate_deaths_to_v2(entry: dict[str, Any]) -> dict[str, Any] | None:
+    raw_d = entry.get("d")
+    if not isinstance(raw_d, dict):
+        raw_ds = entry.get("ds")
+        raw_d = raw_ds.get("d") if isinstance(raw_ds, dict) else None
+    if not isinstance(raw_d, dict):
+        return None
+
+    all_out: dict[str, int] = {}
+    raw_all = raw_d.get("a")
+    if isinstance(raw_all, dict):
+        for k, v in raw_all.items():
+            try:
+                cnt = int(v)
+            except (TypeError, ValueError):
+                continue
+            if cnt <= 0:
+                continue
+            sym = DEATH_TO_SYMBOL.get(str(k), str(k))
+            if sym in SYMBOL_TO_DEATH or len(sym) == 1:
+                all_out[sym] = all_out.get(sym, 0) + cnt
+
+    recent_chars: list[str] = []
+    raw_recent = raw_d.get("r")
+    if isinstance(raw_recent, str):
+        for ch in raw_recent[-DECISION_STATS_WINDOW:]:
+            if ch in SYMBOL_TO_DEATH:
+                recent_chars.append(ch)
+    elif isinstance(raw_recent, list):
+        for item in raw_recent[-DECISION_STATS_WINDOW:]:
+            s = str(item)
+            sym = DEATH_TO_SYMBOL.get(s, s)
+            if sym in SYMBOL_TO_DEATH:
+                recent_chars.append(sym)
+    recent_str = "".join(recent_chars)
+    if not all_out and not recent_str:
+        return None
+    return {"a": all_out, "r": recent_str}
+
+
+def _migrate_agent_state_to_v2(raw_ag: Any, *, is_ppo: bool | None) -> dict[str, Any] | None:
+    if not isinstance(raw_ag, dict) or not raw_ag:
+        return None
+
+    def _f(val: Any, default: float = 0.0) -> float:
+        try:
+            num = float(val)
+            return num if math.isfinite(num) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _i(val: Any, default: int = 0) -> int:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    looks_ppo = (
+        is_ppo is True
+        or "last_policy_loss" in raw_ag
+        or "pl" in raw_ag
+        or "best_fill_ratio" in raw_ag
+        or "bfr" in raw_ag
+    )
+    if looks_ppo:
+        return {
+            "u": _i(raw_ag.get("u", raw_ag.get("total_updates", 0))),
+            "l": round(_f(raw_ag.get("l", raw_ag.get("last_loss", 0.0))), 4),
+            "pl": round(_f(raw_ag.get("pl", raw_ag.get("last_policy_loss", 0.0))), 4),
+            "vl": round(_f(raw_ag.get("vl", raw_ag.get("last_value_loss", 0.0))), 4),
+            "e": round(_f(raw_ag.get("e", raw_ag.get("last_entropy", 0.0))), 4),
+            "v": round(_f(raw_ag.get("v", raw_ag.get("last_value", 0.0))), 3),
+            "kl": round(_f(raw_ag.get("kl", raw_ag.get("last_approx_kl", 0.0))), 6),
+            "bas": round(_f(raw_ag.get("bas", raw_ag.get("best_avg_score", 0.0))), 2),
+            "bfr": round(_f(raw_ag.get("bfr", raw_ag.get("best_fill_ratio", 0.0))), 4),
+        }
+
+    eps_raw = raw_ag.get("eps", raw_ag.get("epsilon"))
+    out: dict[str, Any] = {
+        "eps": round(_f(eps_raw, 1.0) if eps_raw is not None else 1.0, 4),
+        "u": _i(raw_ag.get("u", raw_ag.get("total_updates", 0))),
+        "l": round(_f(raw_ag.get("l", raw_ag.get("last_loss", 0.0))), 4),
+        "bs": _i(raw_ag.get("bs", raw_ag.get("best_score", 0))),
+        "lf": round(_f(raw_ag.get("lf", raw_ag.get("last_fitness", 0.0))), 3),
+    }
+    bf_raw = raw_ag.get("bf", raw_ag.get("best_fitness"))
+    if bf_raw is not None:
+        try:
+            bf_val = float(bf_raw)
+            if math.isfinite(bf_val):
+                out["bf"] = round(bf_val, 3)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def migrate_model_entry_v1_to_v2(entry: dict[str, Any], *, is_ppo: bool | None = None) -> dict[str, Any]:
+    """Конвертирует запись модели из legacy v1 в компактный формат v2."""
+    if not isinstance(entry, dict):
+        return {}
+
+    bbs_out: dict[str, int] = {}
+    raw_bbs = entry.get("bbs")
+    if isinstance(raw_bbs, dict):
+        for k, v in raw_bbs.items():
+            try:
+                bs_key = int(k)
+                best_val = int(v)
+            except (TypeError, ValueError):
+                continue
+            if bs_key in BOARD_SIZES and best_val > 0:
+                bbs_out[str(bs_key)] = best_val
+
+    bhist_out: dict[str, list[list[Any]]] = {}
+    raw_bhist = entry.get("bhist")
+    if isinstance(raw_bhist, dict):
+        for k, items in raw_bhist.items():
+            try:
+                bs_key = int(k)
+            except (TypeError, ValueError):
+                continue
+            if bs_key not in BOARD_SIZES or not isinstance(items, list):
+                continue
+            conv = [row for row in (_convert_history_item_to_v2(it) for it in items) if row is not None]
+            if conv:
+                bhist_out[str(bs_key)] = conv[-HISTORY_LIMIT:]
+
+    if not bhist_out:
+        raw_hist = entry.get("hist")
+        if isinstance(raw_hist, list) and raw_hist:
+            inferred = _infer_legacy_board(raw_hist, bbs_out)
+            conv = [row for row in (_convert_history_item_to_v2(it) for it in raw_hist) if row is not None]
+            if conv:
+                bhist_out[str(inferred)] = conv[-HISTORY_LIMIT:]
+
+    try:
+        ep_val = int(entry.get("ep", 0) or 0)
+    except (TypeError, ValueError):
+        ep_val = 0
+    try:
+        bs_val = int(entry.get("bs", 0) or 0)
+    except (TypeError, ValueError):
+        bs_val = 0
+    try:
+        fit_val = round(float(entry.get("fit", 0.0) or 0.0), 3)
+    except (TypeError, ValueError):
+        fit_val = 0.0
+
+    migrated: dict[str, Any] = {
+        "ep": ep_val,
+        "bs": bs_val,
+        "bbs": bbs_out,
+        "fit": fit_val,
+    }
+    if is_ppo is True or (is_ppo is None and "mb" in entry):
+        migrated["mb"] = bool(entry.get("mb", True))
+    if bhist_out:
+        migrated["bhist"] = bhist_out
+
+    d_v2 = _migrate_deaths_to_v2(entry)
+    if d_v2 is not None:
+        migrated["d"] = d_v2
+
+    ag_v2 = _migrate_agent_state_to_v2(entry.get("ag"), is_ppo=is_ppo)
+    if ag_v2 is not None:
+        migrated["ag"] = ag_v2
+
+    raw_ev = entry.get("ev")
+    if isinstance(raw_ev, dict) and raw_ev:
+        migrated["ev"] = raw_ev
+
+    return migrated
+
+
+def migrate_aux_stats_store(store: Any) -> tuple[dict[str, Any], bool]:
+    """Проверяет схему хранилища статистики и при необходимости однократно переводит v1 -> v2."""
+    if (
+        isinstance(store, dict)
+        and store.get("v") == AUX_STATS_SCHEMA_VERSION
+        and isinstance(store.get("models"), dict)
+    ):
+        return store, False
+
+    raw_models = store.get("models", {}) if isinstance(store, dict) else {}
+    migrated_models: dict[str, Any] = {}
+    if isinstance(raw_models, dict):
+        for key, raw_entry in raw_models.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            key_str = str(key)
+            is_ppo = True if key_str.startswith("snake_ppo") else (False if key_str.startswith(("snake_dqn", "snake_smart")) else None)
+            migrated_models[key_str] = migrate_model_entry_v1_to_v2(raw_entry, is_ppo=is_ppo)
+    return {"v": AUX_STATS_SCHEMA_VERSION, "models": migrated_models}, True
+
+
 def load_aux_stats_store(aux_stats_path: Path) -> dict[str, Any]:
-    default_store: dict[str, Any] = {"models": {}}
+    default_store: dict[str, Any] = {"v": AUX_STATS_SCHEMA_VERSION, "models": {}}
     try:
         st = aux_stats_path.stat()
     except OSError:
@@ -203,12 +456,19 @@ def load_aux_stats_store(aux_stats_path: Path) -> dict[str, Any]:
         return default_store
     if not isinstance(payload, dict):
         return default_store
-    models = payload.get("models", {})
-    return {"models": models if isinstance(models, dict) else {}}
+    migrated, changed = migrate_aux_stats_store(payload)
+    if changed:
+        save_aux_stats_store(migrated, aux_stats_path)
+    return migrated
 
 
 def save_aux_stats_store(store: dict[str, Any], aux_stats_path: Path) -> None:
-    encoded = _json_dumps_bytes(store)
+    models = store.get("models", {}) if isinstance(store, dict) else {}
+    clean_store = {
+        "v": AUX_STATS_SCHEMA_VERSION,
+        "models": models if isinstance(models, dict) else {},
+    }
+    encoded = _json_dumps_bytes(clean_store)
     cache_key = str(aux_stats_path)
     if _write_bytes_atomic(aux_stats_path, encoded):
         try:
@@ -223,7 +483,7 @@ def save_aux_stats_store(store: dict[str, Any], aux_stats_path: Path) -> None:
 
 
 def clear_aux_stats_store(aux_stats_path: Path) -> None:
-    save_aux_stats_store({"models": {}}, aux_stats_path)
+    save_aux_stats_store({"v": AUX_STATS_SCHEMA_VERSION, "models": {}}, aux_stats_path)
 
 
 def reset_session_perf_log(runtime_dir: Path, perf_log_path: Path) -> None:
