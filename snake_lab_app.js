@@ -40,8 +40,8 @@ class SnakeLabApp {
     this.weightFileList = document.getElementById("weightFileList");
     this.weightCreateForm = document.getElementById("weightCreateForm");
     this.weightNameInput = document.getElementById("weightNameInput");
-    this.weightCreateMbRow = document.getElementById("weightCreateMbRow");
-    this.weightCreateMbCheckbox = document.getElementById("weightCreateMbCheckbox");
+    this.weightCreateMbBtn = document.getElementById("weightCreateMbBtn");
+    this.weightCreateMbText = document.getElementById("weightCreateMbText");
     this.weightCreateNewBtn = document.getElementById("weightCreateNewBtn");
     this.weightCreateCopyBtn = document.getElementById("weightCreateCopyBtn");
 
@@ -648,8 +648,9 @@ class SnakeLabApp {
         this.closeSmartModelPopover();
       }
     });
-    this.weightCreateMbCheckbox?.addEventListener("change", () => {
-      this.weightCreateMultiboard = Boolean(this.weightCreateMbCheckbox.checked);
+    this.weightCreateMbBtn?.addEventListener("click", () => {
+      this.weightCreateMultiboard = !this.weightCreateMultiboard;
+      this.syncWeightFileControl();
     });
     this.weightCreateNewBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "new"; });
     this.weightCreateCopyBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "copy"; });
@@ -1492,7 +1493,11 @@ class SnakeLabApp {
     );
 
     this.setText(this.weightActiveLabel, activeLabel);
-    this.setHidden(this.weightMultiboardTag, !activeMultiboard);
+    this.setHidden(this.weightMultiboardTag, !isPpoMode);
+    if (isPpoMode) {
+      this.setText(this.weightMultiboardTag, activeMultiboard ? "Мульти" : "1 карта");
+      this.toggleClass(this.weightMultiboardTag, "is-mb", activeMultiboard);
+    }
     if (this.weightMenuTrigger) {
       this.weightMenuTrigger.title = activeName ? `Веса: ${activeName}` : "Управление файлами весов";
       this.weightMenuTrigger.setAttribute("aria-expanded", this.weightPopoverOpen ? "true" : "false");
@@ -1503,9 +1508,15 @@ class SnakeLabApp {
 
     this.setText(this.weightPopoverTitle, `Файлы весов (${isPpoMode ? "PPO" : "DQN"})`);
     this.setText(this.weightFileCount, this.formatWeightFileCount(files.length));
-    this.setHidden(this.weightCreateMbRow, !isPpoMode);
-    if (this.weightCreateMbCheckbox && this.weightCreateMbCheckbox.checked !== this.weightCreateMultiboard) {
-      this.weightCreateMbCheckbox.checked = this.weightCreateMultiboard;
+    this.setHidden(this.weightCreateMbBtn, !isPpoMode);
+    if (this.weightCreateMbBtn) {
+      const createMb = this.weightCreateMultiboard;
+      this.setText(this.weightCreateMbText, createMb ? "Мульти" : "1 карта");
+      this.toggleClass(this.weightCreateMbBtn, "is-on", createMb);
+      this.weightCreateMbBtn.setAttribute("aria-checked", createMb ? "true" : "false");
+      this.weightCreateMbBtn.title = createMb
+        ? "Режим создаваемого файла: Мульти-поле (нажмите, чтобы выбрать 1 карту)"
+        : "Режим создаваемого файла: 1 карта (нажмите, чтобы выбрать Мульти-поле)";
     }
 
     const editingActive = Boolean(
@@ -1557,7 +1568,7 @@ class SnakeLabApp {
         : "Обучение на 1 карте (нажмите, чтобы включить Мульти-поле)";
       const mbBadge = isPpoMode
         ? (isActive
-          ? `<button type="button" class="weight-row-mb-switch${isMb ? " is-on" : ""}" data-weight-action="toggle-mb" role="switch" aria-checked="${isMb ? "true" : "false"}" title="${mbTitle}"><span class="weight-mini-slider" aria-hidden="true"></span><span>Мульти</span></button>`
+          ? `<button type="button" class="weight-row-mb-switch${isMb ? " is-on" : ""}" data-weight-action="toggle-mb" role="switch" aria-checked="${isMb ? "true" : "false"}" title="${mbTitle}"><span class="weight-mini-slider" aria-hidden="true"></span><span>${isMb ? "Мульти" : "1 карта"}</span></button>`
           : `<span class="weight-row-badge${isMb ? " is-mb" : ""}">${isMb ? "Мульти" : "1 карта"}</span>`)
         : "";
       const epMeta = episodes > 0 ? `<span class="weight-row-ep">${episodes} эп.</span>` : "";
