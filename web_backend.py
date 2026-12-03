@@ -4,7 +4,7 @@ import os
 import warnings
 warnings.filterwarnings("ignore", message=".*A NumPy version.*SciPy.*", category=UserWarning)
 # Настройки окружения и потоков CPU (баланс скорости PPO-батчей и отзывчивости UI/SSE)
-_CPU_TORCH_THREADS = max(1, min(6, (os.cpu_count() or 4) // 2))
+_CPU_TORCH_THREADS = max(1, min(8, (os.cpu_count() or 4) * 2 // 3))
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 os.environ['OMP_NUM_THREADS'] = str(_CPU_TORCH_THREADS)
@@ -15,15 +15,16 @@ os.environ['NUMEXPR_NUM_THREADS'] = str(_CPU_TORCH_THREADS)
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import gc
 import json
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
-from typing import Any, Deque, Iterator
+from typing import Any, Callable, Deque, Iterator
 import numpy as np
 import torch
 torch.set_num_threads(_CPU_TORCH_THREADS)
@@ -61,6 +62,7 @@ from backend_config import (
     BOARD_SIZES,
     DEATH_REASON_ORDER,
     DECISION_STATS_WINDOW,
+    DEFAULT_SPEED_PRESET,
     DIRECTIONS,
     ENDGAME_IDX,
     ENDGAME_MERGE_BONUS,
@@ -73,8 +75,11 @@ from backend_config import (
     NETWORK_INPUT_ADAPTER_MODE,
     POCKET_MERGE_START_IDX,
     POCKET_SPLIT_START_IDX,
+    PPO_CNN_RESBLOCKS,
+    PPO_CNN_STRIDE1,
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
+    PPO_GRU_DIM,
     PPO_HIDDEN_LAYER_1,
     PPO_HIDDEN_LAYER_2,
     PPO_MAP_CHANNELS,
@@ -85,10 +90,13 @@ from backend_config import (
     SLOW_API_MS,
     SLOW_NETWORK_MS,
     SLOW_STEP_MS,
+    SPEED_PRESET_VERSION,
     STARTUP_BOARD_SIZE,
     REASON_LABELS,
     SIGNAL_LABELS,
     TERMINAL_REASONS,
+    coerce_speed_preset,
+    get_speed_preset,
     hunger_budget_for,
 )
 
@@ -101,15 +109,19 @@ from dqn_agent import (
 )
 from ppo_agent import PPOAgent, ParallelPPORunner, build_multiboard_layout, format_multiboard_summary
 from runtime_storage import (
+    checkpoint_filename_for_slug,
     checkpoint_path_for_agent as _checkpoint_path_for_agent,
     clear_aux_stats_store as _clear_aux_stats_store,
-    compact_model_stats,
+    default_checkpoint_name,
+    is_valid_checkpoint_filename,
+    list_weight_files,
     load_aux_stats_store as _load_aux_stats_store,
     log_perf as _log_perf,
     model_stats_key,
     prune_model_stats_store,
     reset_session_perf_log as _reset_session_perf_log,
     save_aux_stats_store as _save_aux_stats_store,
+    weight_display_label,
     write_json_atomic,
 )
 from snake_env import SnakeEnv, relative_to_absolute
@@ -149,8 +161,9 @@ ALL_SIGNAL_SHORT_LABELS: dict[str, str] = {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT
 # Подпись меняется автоматически при изменении количества сигналов или размеров слоёв
 ARCH_SIGNATURE = f"sig_{GLOBAL_SIGNAL_COUNT}_{HIDDEN_LAYER_1}_{HIDDEN_LAYER_2}"
 PPO_ARCH_SIGNATURE = (
-    f"ppo_split_p1_c{PPO_CONV1_CHANNELS}_{PPO_CONV2_CHANNELS}_f{PPO_MAP_FEAT_SIZE}_"
-    f"map{PPO_MAP_CHANNELS}x{PPO_MAP_SIZE}_sig{PPO_SIGNAL_COUNT}_{PPO_HIDDEN_LAYER_1}_{PPO_HIDDEN_LAYER_2}"
+    f"ppo_v2_gru{PPO_GRU_DIM}_s{PPO_CNN_STRIDE1}_rb{PPO_CNN_RESBLOCKS}_"
+    f"c{PPO_CONV1_CHANNELS}_{PPO_CONV2_CHANNELS}_f{PPO_MAP_FEAT_SIZE}_"
+    f"map{PPO_MAP_CHANNELS}x{PPO_MAP_SIZE}_sig{PPO_SIGNAL_COUNT}"
 )
 
 
@@ -312,16 +325,25 @@ class SnakeWebBackend:
         self.lock = threading.RLock()
         self.agent_lock = threading.RLock()
         self.agent_slot_lock = threading.RLock()
+        self._preload_threads: list[threading.Thread] = []
         self.ppo_worker_lock = threading.Lock()
+        self._smart_load_lock = threading.Lock()
         self._ppo_paused = False
+        self._ppo_pause_requests = 0
+        self._ppo_pause_meta_lock = threading.Lock()
         self._ppo_wake_event = threading.Event()
         self._frame_cond = threading.Condition()
         self._frame_seq = 0
         self._frame_json_bytes: bytes = b"{}"
         self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snake-save")
         self._save_in_flight = False
+        self._save_future: Any = None
+        self._storage_io_lock = threading.RLock()
+        self._last_saved_active_context: tuple[str, dict[str, object]] | None = None
         self._win_timer_enabled = _win_timer_begin()
         self.agent_slots: dict[str, AgentSlot] = {}
+        self.active_weight_files: dict[str, str] = {kind: default_checkpoint_name(kind) for kind in AGENT_KINDS}
+        self._weights_list_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.stop_event = threading.Event()
         
         self._pending_save = False
@@ -334,7 +356,9 @@ class SnakeWebBackend:
         self._smart_models_cache: list[dict[str, Any]] = []
         self._smart_models_cache_at = 0.0
         self._smart_models_cache_key: tuple[tuple[str, int, int], ...] = ()
+        self.boot_id = f"{os.getpid()}-{time.time_ns()}"
         self.restart_pending = False
+        self._saved_for_shutdown = False
 
         self.game = SnakeEnv(board_size=STARTUP_BOARD_SIZE)
         self.agent_kind = "dqn"
@@ -344,12 +368,13 @@ class SnakeWebBackend:
         self.running = True
         self.training = False
         self.mode = "ai"
-        self.speed = 8
+        self.speed = DEFAULT_SPEED_PRESET
         self.live_reward = 0.0
         self.episode_reward = 0.0
         self.fitness_ema = 0.0
         self.best_score = 0
         self.board_best_scores: dict[int, int] = {self.game.board_size: 0}
+        self.board_histories: dict[int, list[EpisodeStats]] = {int(self.game.board_size): []}
         self.episode_counter = 0
         self.last_action = 0
         self.last_action_random = False
@@ -359,19 +384,22 @@ class SnakeWebBackend:
         self.last_death_snapshot: dict[str, Any] | None = None
         self.last_state = self._current_observation()
         self.last_q_values = np.zeros(len(MODEL_ACTION_LABELS), dtype=np.float32)
-        self.history: list[EpisodeStats] = []
+        self.history: list[EpisodeStats] = self.board_histories[int(self.game.board_size)]
         self.persistence_enabled = True
         self.decision_stats = make_decision_stats()
         self.recent_step_snapshots: Deque[dict[str, Any]] = deque(maxlen=18)
         self.training_display_index = 0
         self.ppo_multiboard = True
         self.last_eval_result: dict[str, Any] | None = None
+        self.board_eval_results: dict[int, dict[str, Any]] = {}
         self._eval_running = False
+        self._eval_progress: dict[str, Any] | None = None
         self._eval_generation = 0
         self._eval_cancel_event = threading.Event()
 
         self._sync_network_source()
         self._load_active_context()
+        self._sync_torch_threads()
         self._load_state(force_cpu=force_cpu)
         self._store_active_agent_slot(loaded_checkpoint=True)
         
@@ -379,6 +407,7 @@ class SnakeWebBackend:
         self._reset_training_runner(startup_board_size)
         self.game = SnakeEnv(board_size=startup_board_size)
         self._select_board_best_score(startup_board_size)
+        self._select_board_history(startup_board_size)
         self._reset_environment_state()
         self.running = False
         self._update_frame_cache()
@@ -417,14 +446,18 @@ class SnakeWebBackend:
 
     @contextmanager
     def _pause_ppo_worker(self) -> Iterator[None]:
-        self._ppo_paused = True
+        with self._ppo_pause_meta_lock:
+            self._ppo_pause_requests += 1
+            self._ppo_paused = True
         self.ppo_worker_lock.acquire()
         try:
             yield
         finally:
-            self._ppo_paused = False
             self.ppo_worker_lock.release()
-            if self.running and self.training and self.agent_kind == "ppo":
+            with self._ppo_pause_meta_lock:
+                self._ppo_pause_requests = max(0, self._ppo_pause_requests - 1)
+                self._ppo_paused = self._ppo_pause_requests > 0
+            if not self._ppo_paused and self.running and self.training and self.agent_kind == "ppo":
                 self._ppo_wake_event.set()
 
     def shutdown(self, *, fast: bool = False) -> None:
@@ -436,17 +469,20 @@ class SnakeWebBackend:
             self._frame_cond.notify_all()
         self.ppo_thread.join(timeout=0.5 if fast else 2.0)
         self.thread.join(timeout=0.4 if fast else 2.0)
-        self._save_executor.shutdown(wait=not fast)
-        payloads = None
-        acquired = self.lock.acquire(timeout=0.5 if fast else -1)
-        if acquired:
-            try:
-                self._pending_save = False
-                payloads = self._capture_save_payloads()
-            finally:
-                self.lock.release()
-        if payloads is not None:
-            self._write_save_payloads(*payloads)
+        for preload_thread in list(self._preload_threads):
+            preload_thread.join(timeout=0.5 if fast else 2.0)
+        self._save_executor.shutdown(wait=True)
+        if not self._saved_for_shutdown:
+            payloads = None
+            acquired = self.lock.acquire(timeout=0.5 if fast else -1)
+            if acquired:
+                try:
+                    self._pending_save = False
+                    payloads = self._capture_save_payloads()
+                finally:
+                    self.lock.release()
+            if payloads is not None:
+                self._write_save_payloads(*payloads)
         _win_timer_end(self._win_timer_enabled)
         self._win_timer_enabled = False
 
@@ -456,8 +492,54 @@ class SnakeWebBackend:
         # Для DQN всегда возвращаем базовый вектор из 34 сигналов
         return self.game.get_observation_grid()
 
-    def _checkpoint_path(self) -> Path:
-        return checkpoint_path_for_agent(self.agent_kind)
+    def _checkpoint_path(self, agent_kind: str | None = None) -> Path:
+        target_kind = agent_kind or self.agent_kind
+        default_name = default_checkpoint_name(target_kind)
+        filename = self.active_weight_files.get(target_kind) or default_name
+        if not is_valid_checkpoint_filename(target_kind, filename):
+            filename = default_name
+        return RUNTIME_DIR / filename
+
+    def _invalidate_weights_cache(self, agent_kind: str | None = None) -> None:
+        if agent_kind is None:
+            self._weights_list_cache.clear()
+        else:
+            self._weights_list_cache.pop(agent_kind, None)
+
+    def _weights_payload(self) -> dict[str, Any]:
+        target_kind = self.agent_kind
+        active_name = self._checkpoint_path(target_kind).name
+        now = time.perf_counter()
+        cached = self._weights_list_cache.get(target_kind)
+        files: list[dict[str, Any]] | None = None
+        if cached is not None and (now - cached[0]) < 3.0:
+            if any(item.get("name") == active_name for item in cached[1]):
+                files = cached[1]
+        if files is None:
+            with self._storage_io_lock:
+                stats_store = load_aux_stats_store()
+                stats_models = stats_store.get("models", {}) if isinstance(stats_store, dict) else {}
+                files = list_weight_files(
+                    RUNTIME_DIR,
+                    target_kind,
+                    active_filename=active_name,
+                    stats_models=stats_models if isinstance(stats_models, dict) else None,
+                )
+            self._weights_list_cache[target_kind] = (now, files)
+        copied_files: list[dict[str, Any]] = []
+        for item in files:
+            entry = dict(item)
+            if entry.get("name") == active_name:
+                if target_kind == "ppo":
+                    entry["multiboard"] = bool(self.ppo_multiboard)
+                entry["episodes"] = int(self.episode_counter)
+            copied_files.append(entry)
+        return {
+            "active": active_name,
+            "label": weight_display_label(target_kind, active_name),
+            "is_default": active_name == default_checkpoint_name(target_kind),
+            "files": copied_files,
+        }
 
     def _expected_state_size(self) -> int:
         return PPO_SIGNAL_COUNT if self.agent_kind == "ppo" else GLOBAL_SIGNAL_COUNT
@@ -474,6 +556,84 @@ class SnakeWebBackend:
     def _select_board_best_score(self, board_size: int | None = None) -> None:
         target_size = int(board_size if board_size is not None else self.game.board_size)
         self.best_score = int(self.board_best_scores.get(target_size, 0))
+
+    def _sync_board_history(self) -> None:
+        board_size = int(self.game.board_size)
+        if len(self.history) > HISTORY_LIMIT:
+            del self.history[:-HISTORY_LIMIT]
+        self.board_histories[board_size] = self.history
+
+    def _select_board_history(self, board_size: int | None = None) -> None:
+        target_size = int(board_size if board_size is not None else self.game.board_size)
+        bucket = self.board_histories.setdefault(target_size, [])
+        if len(bucket) > HISTORY_LIMIT:
+            del bucket[:-HISTORY_LIMIT]
+        self.history = bucket
+
+    def _append_board_history(self, board_size: int, entry: EpisodeStats) -> None:
+        target_size = int(board_size)
+        bucket = self.board_histories.setdefault(target_size, [])
+        bucket.append(entry)
+        if len(bucket) > HISTORY_LIMIT:
+            del bucket[:-HISTORY_LIMIT]
+        if target_size == int(self.game.board_size):
+            self.history = bucket
+
+    @staticmethod
+    def _pack_history_items(items: list[EpisodeStats]) -> list[list[Any]]:
+        return [
+            [
+                i.episode,
+                i.score,
+                i.steps,
+                DEATH_TO_SYMBOL.get(i.reason, i.reason),
+                round(i.fitness, 3),
+                round(i.reward, 3),
+                round(i.mutation, 4),
+                round(i.loss, 4),
+                i.best_score,
+            ]
+            for i in items
+        ]
+
+    @staticmethod
+    def _unpack_history_items(raw_items: Any) -> list[EpisodeStats]:
+        if not isinstance(raw_items, list):
+            return []
+        unpacked: list[EpisodeStats] = []
+        for item in raw_items:
+            try:
+                if not (isinstance(item, list) and len(item) >= 9):
+                    continue
+                unpacked.append(EpisodeStats(
+                    episode=int(item[0]),
+                    score=int(item[1]),
+                    reward=float(item[5]),
+                    mutation=float(item[6]),
+                    fitness=float(item[4]),
+                    steps=int(item[2]),
+                    best_score=int(item[8]),
+                    reason=SYMBOL_TO_DEATH.get(str(item[3]), str(item[3])),
+                    loss=float(item[7]),
+                ))
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+        if len(unpacked) > HISTORY_LIMIT:
+            unpacked = unpacked[-HISTORY_LIMIT:]
+        return unpacked
+
+    def _infer_legacy_history_board(self, items: list[EpisodeStats]) -> int:
+        for item in reversed(items):
+            if item.reason == "victory":
+                for bs in BOARD_SIZES:
+                    if item.score == bs * bs - 3:
+                        return int(bs)
+        current_board = int(self.game.board_size)
+        if items and items[-1].best_score > 0 and self.board_best_scores.get(current_board, 0) != items[-1].best_score:
+            matches = [bs for bs, best in self.board_best_scores.items() if best == items[-1].best_score]
+            if len(matches) == 1:
+                return int(matches[0])
+        return current_board
 
     def _ensure_runtime_consistency(self) -> None:
         expected_state_size = self._expected_state_size()
@@ -508,12 +668,17 @@ class SnakeWebBackend:
                 loaded_checkpoint=loaded_checkpoint,
             )
 
-    def _load_agent_checkpoint_into(self, agent: DQNAgent | PPOAgent, agent_kind: str | None = None) -> bool:
+    def _load_agent_checkpoint_into(
+        self,
+        agent: DQNAgent | PPOAgent,
+        agent_kind: str | None = None,
+        checkpoint_path: Path | None = None,
+    ) -> bool:
         target_kind = agent_kind or self.agent_kind
-        checkpoint_path = checkpoint_path_for_agent(target_kind)
-        if not checkpoint_path.exists():
+        target_path = checkpoint_path or self._checkpoint_path(target_kind)
+        if not target_path.exists():
             return False
-        payload = torch.load(checkpoint_path, map_location="cpu")
+        payload = torch.load(target_path, map_location="cpu")
         if not isinstance(payload, dict):
             return False
         if payload.get("arch_signature") != arch_signature_for_agent(target_kind):
@@ -551,7 +716,9 @@ class SnakeWebBackend:
             if blocking:
                 preload()
             else:
-                threading.Thread(target=preload, daemon=True).start()
+                t = threading.Thread(target=preload, daemon=True)
+                self._preload_threads.append(t)
+                t.start()
 
     def _agent_slots_payload(self) -> dict[str, dict[str, Any]]:
         payload: dict[str, dict[str, Any]] = {}
@@ -566,11 +733,16 @@ class SnakeWebBackend:
                 }
         return payload
 
+    def _sync_torch_threads(self) -> None:
+        target = 1 if self.agent_kind == "dqn" else _CPU_TORCH_THREADS
+        if torch.get_num_threads() != target:
+            torch.set_num_threads(target)
+
     def _sync_network_source(self) -> None:
         if self.mode == "smart":
             self.network_source = self.smart_agent.label
         elif self.agent_kind == "ppo":
-            self.network_source = f"PPO ({PPO_MAP_SIZE}x{PPO_MAP_SIZE} Map)"
+            self.network_source = f"PPO GRU ({PPO_MAP_SIZE}×{PPO_MAP_SIZE})"
         else:
             self.network_source = "DQN policy"
 
@@ -697,6 +869,7 @@ class SnakeWebBackend:
         self.game = SnakeEnv(board_size=self.game.board_size)
         if not self._load_active_aux_stats():
             self._reset_aux_stats()
+        self._select_board_eval_result(self.game.board_size)
         self._reset_environment_state()
         self.last_state = self._current_observation()
         _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
@@ -732,12 +905,17 @@ class SnakeWebBackend:
                 snake_length=len(self.game.snake),
             )
 
-    def _visual_speed(self) -> int:
-        return max(1, int(self.speed))
+    def _speed_preset(self) -> dict[str, Any]:
+        return get_speed_preset(self.speed)
+
+    def _visual_speed(self) -> float:
+        preset = self._speed_preset()
+        if self.training and self.agent_kind == "ppo":
+            return float(preset["train_visual_fps"])
+        return float(preset["ai_fps"])
 
     def _training_burst(self) -> int:
-        speed = max(1, int(self.speed))
-        return max(1, min(16, speed))
+        return int(self._speed_preset()["dqn_burst"])
 
     def _ppo_training_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -768,7 +946,14 @@ class SnakeWebBackend:
                 if runner_ref is None or not isinstance(agent_ref, PPOAgent):
                     continue
                 prev_updates = int(agent_ref.total_updates)
-                completed = runner_ref.step_alive(agent_ref)
+                completed = runner_ref.step_alive(
+                    agent_ref,
+                    should_abort=lambda: (
+                        self.stop_event.is_set()
+                        or self._ppo_paused
+                        or not (self.running and self.training and self.agent_kind == "ppo")
+                    ),
+                )
 
             did_update = isinstance(agent_ref, PPOAgent) and int(agent_ref.total_updates) > prev_updates
             if completed or did_update:
@@ -800,9 +985,9 @@ class SnakeWebBackend:
                 if did_update or new_best_policy:
                     self._flush_ppo_save_from_worker(agent_ref)
 
-            speed = int(self.speed)
-            if speed < 32:
-                target_dt = 1.0 / max(4.0, float(speed) * 2.5)
+            ppo_hz = self._speed_preset()["ppo_batch_hz"]
+            if ppo_hz is not None:
+                target_dt = 1.0 / float(ppo_hz)
                 remaining = target_dt - (time.perf_counter() - step_started)
                 if remaining > 0.001:
                     time.sleep(min(0.05, remaining))
@@ -825,6 +1010,7 @@ class SnakeWebBackend:
             action=act,
             action_random=False,
             greedy_action=greedy,
+            action_scores=probs,
         )
         pre_step_risks = evaluate_pre_step_risks(self.game, state, act)
         is_endgame = float(state[ENDGAME_IDX]) > 0.5
@@ -862,25 +1048,13 @@ class SnakeWebBackend:
         self.last_reason = reason
         self.live_reward = float(shaped_reward)
         self.last_penalty_reasons = all_penalties
-        self._record_decision_stat("steps", reason)
-        self._record_decision_stat("choices", MODEL_ACTION_LABELS[act])
 
         if done:
-            recent_steps = self._recent_unique_death_steps(limit=8)
-            self.last_death_snapshot = {
-                "reason": reason,
-                "size": self.game.board_size,
-                "score": self.game.score,
-                "step_count": self.game.step_count,
-                "steps_without_food": self.game.steps_without_food,
-                "direction": self.game.direction,
-                "snake": [{"x": x, "y": y} for x, y in self.game.snake],
-                "food": {"x": self.game.food[0], "y": self.game.food[1]},
-                "eaten_food_trail": [{"x": x, "y": y} for x, y in self.game.eaten_food_trail],
-                "recent_steps": recent_steps,
-            }
+            self.last_death_snapshot = self._build_episode_outcome_snapshot(reason=reason, source="showcase")
             self.last_outcome_reason = reason
             self.game.reset(return_obs=False)
+            if isinstance(self.agent, PPOAgent):
+                self.agent.reset_showcase_state()
             self.recent_step_snapshots.clear()
         self.last_state = self._current_observation()
 
@@ -901,12 +1075,14 @@ class SnakeWebBackend:
                 if self.running:
                     if self.training and self.agent_kind == "ppo":
                         self._ppo_wake_event.set()
-                        step_interval = 1.0 / max(1, self._visual_speed())
-                        accumulator = min(accumulator + delta, step_interval * 2.0)
-                        if accumulator >= step_interval:
+                        step_interval = 1.0 / max(0.5, float(self._visual_speed()))
+                        accumulator = min(accumulator + delta, step_interval * 3.0)
+                        steps_run = 0
+                        while accumulator >= step_interval and steps_run < 3:
                             accumulator -= step_interval
                             self._perform_ppo_showcase_step()
                             self._update_frame_cache()
+                            steps_run += 1
                             did_work = True
                         sleep_hint = max(0.001, min(0.004, (step_interval - accumulator) * 0.5))
                     elif self.training:
@@ -917,12 +1093,14 @@ class SnakeWebBackend:
                             did_work = True
                         sleep_hint = 0.001
                     else:
-                        step_interval = 1.0 / max(1, self.speed)
-                        accumulator = min(accumulator + delta, step_interval * 2.0)
-                        if accumulator >= step_interval:
+                        step_interval = 1.0 / max(0.5, float(self._speed_preset()["ai_fps"]))
+                        accumulator = min(accumulator + delta, step_interval * 3.0)
+                        steps_run = 0
+                        while accumulator >= step_interval and steps_run < 3:
                             accumulator -= step_interval
                             self._perform_step(training_mode=False)
                             self._update_frame_cache()
+                            steps_run += 1
                             did_work = True
                         sleep_hint = max(0.001, min(0.004, (step_interval - accumulator) * 0.5))
                 else:
@@ -955,9 +1133,24 @@ class SnakeWebBackend:
         reason = str(payload.get("reason", "unknown"))
         ep_board = int(payload.get("board_size", self.game.board_size))
         active_board = int(self.game.board_size)
+        loss_val = float(payload.get("loss", getattr(self.agent, "last_loss", 0.0)))
 
-        self.board_best_scores[ep_board] = max(int(self.board_best_scores.get(ep_board, 0)), score)
+        ep_board_best = max(int(self.board_best_scores.get(ep_board, 0)), score)
+        self.board_best_scores[ep_board] = ep_board_best
         if ep_board != active_board:
+            board_bucket = self.board_histories.get(ep_board)
+            next_ep = (board_bucket[-1].episode + 1) if board_bucket else 1
+            self._append_board_history(ep_board, EpisodeStats(
+                episode=next_ep,
+                score=score,
+                reward=float(payload.get("reward", 0.0)),
+                mutation=0.0,
+                fitness=-loss_val,
+                steps=step_count,
+                best_score=ep_board_best,
+                reason=reason,
+                loss=loss_val,
+            ))
             return
 
         self.episode_counter += 1
@@ -966,8 +1159,7 @@ class SnakeWebBackend:
         if reason in DEATH_REASON_ORDER:
             self._record_decision_stat("deaths", reason)
 
-        loss_val = float(payload.get("loss", getattr(self.agent, "last_loss", 0.0)))
-        self.history.append(EpisodeStats(
+        self._append_board_history(active_board, EpisodeStats(
             episode=self.episode_counter,
             score=score,
             reward=float(payload.get("reward", 0.0)),
@@ -978,8 +1170,6 @@ class SnakeWebBackend:
             reason=reason,
             loss=loss_val,
         ))
-        if len(self.history) > HISTORY_LIMIT:
-            self.history.pop(0)
 
         if update_death_snapshot:
             self.last_death_snapshot = self._snapshot_for_completed_training(payload)
@@ -1099,6 +1289,7 @@ class SnakeWebBackend:
             action=visible_action,
             action_random=was_random,
             greedy_action=greedy_action,
+            action_scores=q_values,
         )
 
         pre_step_risks = evaluate_pre_step_risks(self.game, state, visible_action)
@@ -1107,7 +1298,7 @@ class SnakeWebBackend:
         is_pocket_split = float(state[POCKET_SPLIT_START_IDX + visible_action]) > 0.5
         is_pocket_merge = float(state[POCKET_MERGE_START_IDX + visible_action]) > 0.5
 
-        _, reward, done, info = self.game.step(absolute_direction)
+        _, reward, done, info = self.game.step(absolute_direction, return_obs=False)
         reason = str(info["reason"])
         next_state = self._current_observation()
 
@@ -1133,8 +1324,10 @@ class SnakeWebBackend:
         self.last_reason = reason
         self.last_penalty_reasons = [str(item) for item in info.get("penalty_reasons", [])] + extra_penalties
         step_number = int(info.get("steps", self.game.step_count))
-        self._record_decision_stat("choices", MODEL_ACTION_LABELS[visible_action])
-        self._record_decision_stat("steps", self.last_reason)
+        record_stats = bool(training_mode or self.mode == "smart")
+        if record_stats:
+            self._record_decision_stat("choices", MODEL_ACTION_LABELS[visible_action])
+            self._record_decision_stat("steps", self.last_reason)
         pre_step_snapshot["outcome_reason"] = self.last_reason
         pre_step_snapshot["penalty_reasons"] = list(self.last_penalty_reasons)
         pre_step_snapshot["steps_without_food"] = int(self.game.steps_without_food)
@@ -1181,76 +1374,81 @@ class SnakeWebBackend:
             )
 
     def _finish_episode(self, reason: str, *, training_mode: bool) -> None:
-        self.episode_counter += 1
-        is_new_best = self.game.score > self.best_score
-        self.best_score = max(self.best_score, self.game.score)
-        self._sync_board_best_score()
-        if reason in DEATH_REASON_ORDER:
-            self._record_decision_stat("deaths", reason)
-        recent_steps = self._recent_unique_death_steps(limit=8)
-        self.last_death_snapshot = {
-            "reason": reason,
-            "size": self.game.board_size,
-            "score": self.game.score,
-            "step_count": self.game.step_count,
-            "steps_without_food": self.game.steps_without_food,
-            "direction": self.game.direction,
-            "snake": [{"x": x, "y": y} for x, y in self.game.snake],
-            "food": {"x": self.game.food[0], "y": self.game.food[1]},
-            "eaten_food_trail": [{"x": x, "y": y} for x, y in self.game.eaten_food_trail],
-            "recent_steps": recent_steps,
-        }
-        fitness = self.agent.finish_episode(
-            score=self.game.score,
-            reward=self.episode_reward,
-            steps=self.game.step_count,
-            reason=reason,
-            board_size=self.game.board_size,
-            max_steps_without_food=self.game.max_steps_without_food,
-        ) if training_mode else float(getattr(self.agent, "last_fitness", 0.0))
-
-        if training_mode:
-            self.fitness_ema = fitness if self.fitness_ema == 0 else self.fitness_ema * 0.85 + fitness * 0.15
-
-        self.history.append(EpisodeStats(
-            episode=self.episode_counter,
-            score=self.game.score,
-            reward=self.episode_reward,
-            mutation=float(getattr(self.agent, "epsilon", getattr(self.agent, "mutation_rate", 0.0))),
-            fitness=fitness,
-            steps=self.game.step_count,
-            best_score=self.best_score,
-            reason=reason,
-            loss=float(getattr(self.agent, "last_loss", 0.0)) if self.mode != "smart" else 0.0,
-        ))
-        if len(self.history) > HISTORY_LIMIT:
-            self.history.pop(0)
-
+        record_stats = bool(training_mode or self.mode == "smart")
+        source = "training" if training_mode else ("smart" if self.mode == "smart" else "ai")
+        self.last_death_snapshot = self._build_episode_outcome_snapshot(reason=reason, source=source)
         self.last_outcome_reason = reason
+
+        if record_stats:
+            self.episode_counter += 1
+            is_new_best = self.game.score > self.best_score
+            self.best_score = max(self.best_score, self.game.score)
+            self._sync_board_best_score()
+            if reason in DEATH_REASON_ORDER:
+                self._record_decision_stat("deaths", reason)
+            fitness = self.agent.finish_episode(
+                score=self.game.score,
+                reward=self.episode_reward,
+                steps=self.game.step_count,
+                reason=reason,
+                board_size=self.game.board_size,
+                max_steps_without_food=self.game.max_steps_without_food,
+            ) if training_mode else float(getattr(self.agent, "last_fitness", 0.0))
+
+            if training_mode:
+                self.fitness_ema = fitness if self.fitness_ema == 0 else self.fitness_ema * 0.85 + fitness * 0.15
+
+            self._append_board_history(int(self.game.board_size), EpisodeStats(
+                episode=self.episode_counter,
+                score=self.game.score,
+                reward=self.episode_reward,
+                mutation=float(getattr(self.agent, "epsilon", getattr(self.agent, "mutation_rate", 0.0))),
+                fitness=fitness,
+                steps=self.game.step_count,
+                best_score=self.best_score,
+                reason=reason,
+                loss=float(getattr(self.agent, "last_loss", 0.0)) if self.mode != "smart" else 0.0,
+            ))
+            self._schedule_save(urgent=is_new_best or reason == "victory")
+
         self.game.reset()
+        if isinstance(self.agent, PPOAgent):
+            self.agent.reset_live_state()
+        self.recent_step_snapshots.clear()
         self.episode_reward = 0.0
         self.last_state = self._current_observation()
         _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
-        self._schedule_save(urgent=is_new_best or reason == "victory")
 
     def _recent_unique_death_steps(self, limit: int = 5) -> list[dict[str, Any]]:
         unique_steps: list[dict[str, Any]] = []
-        seen_signatures: set[str] = set()
+        seen_signatures: set[Any] = set()
 
         for snapshot in reversed(self.recent_step_snapshots):
-            signature = json.dumps(
-                {
-                    "snake": snapshot.get("snake"),
-                    "food": snapshot.get("food"),
-                    "planned_target": snapshot.get("planned_target"),
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-            )
+            raw_snake = snapshot.get("snake")
+            raw_food = snapshot.get("food")
+            raw_target = snapshot.get("planned_target")
+            if isinstance(raw_food, dict):
+                signature: Any = (
+                    tuple((p["x"], p["y"]) for p in (raw_snake or ())),
+                    (raw_food["x"], raw_food["y"]),
+                    (raw_target["x"], raw_target["y"]) if isinstance(raw_target, dict) else raw_target,
+                )
+            else:
+                signature = (raw_snake, raw_food, raw_target)
             if signature in seen_signatures:
                 continue
             seen_signatures.add(signature)
-            unique_steps.append(snapshot)
+            item = dict(snapshot)
+            if raw_snake is not None and (not raw_snake or not isinstance(raw_snake[0], dict)):
+                item["snake"] = [{"x": x, "y": y} for x, y in raw_snake]
+            if not isinstance(raw_food, dict) and raw_food is not None:
+                item["food"] = {"x": raw_food[0], "y": raw_food[1]}
+            raw_trail = snapshot.get("eaten_food_trail")
+            if raw_trail is not None and (not raw_trail or not isinstance(raw_trail[0], dict)):
+                item["eaten_food_trail"] = [{"x": x, "y": y} for x, y in raw_trail]
+            if not isinstance(raw_target, dict) and raw_target is not None:
+                item["planned_target"] = {"x": raw_target[0], "y": raw_target[1]}
+            unique_steps.append(item)
             if len(unique_steps) >= limit:
                 break
 
@@ -1268,6 +1466,9 @@ class SnakeWebBackend:
         self.last_outcome_reason = "new_game"
         self.last_penalty_reasons = []
         self.recent_step_snapshots.clear()
+        if isinstance(self.agent, PPOAgent):
+            self.agent.reset_live_state()
+            self.agent.reset_showcase_state()
         self.last_state = self._current_observation()
         _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
 
@@ -1278,24 +1479,52 @@ class SnakeWebBackend:
         action: int,
         action_random: bool,
         greedy_action: int,
+        action_scores: Any = None,
     ) -> dict[str, Any]:
         head_x, head_y = self.game.snake[0]
         move_x, move_y = DIRECTIONS[absolute_direction]
-        next_head = {"x": head_x + move_x, "y": head_y + move_y}
-        return {
+        snapshot: dict[str, Any] = {
             "size": self.game.board_size,
             "score": self.game.score,
             "step_count": self.game.step_count,
+            "hunger_budget": int(round(safe_hunger_budget_for(self.game.score, self.game.board_size))),
             "direction": self.game.direction,
-            "snake": [{"x": x, "y": y} for x, y in self.game.snake],
-            "food": {"x": self.game.food[0], "y": self.game.food[1]},
-            "eaten_food_trail": [{"x": x, "y": y} for x, y in self.game.eaten_food_trail],
+            "snake": tuple(self.game.snake),
+            "food": self.game.food,
+            "eaten_food_trail": tuple(self.game.eaten_food_trail),
             "planned_direction": absolute_direction,
-            "planned_target": next_head,
+            "planned_target": (head_x + move_x, head_y + move_y),
             "action": int(action),
             "action_random": bool(action_random),
             "greedy_action": int(greedy_action),
             "move_risks": self.game.relative_move_risks(),
+        }
+        if action_scores is not None:
+            try:
+                snapshot["action_scores"] = [round(float(v), 4) for v in action_scores]
+            except (TypeError, ValueError):
+                pass
+        return snapshot
+
+    def _build_episode_outcome_snapshot(self, *, reason: str, source: str) -> dict[str, Any]:
+        board_size = int(self.game.board_size)
+        board_cells = max(1, board_size * board_size)
+        return {
+            "reason": reason,
+            "source": source,
+            "agent_kind": "smart" if self.mode == "smart" else str(self.agent_kind),
+            "size": board_size,
+            "score": int(self.game.score),
+            "max_score": max(1, board_cells - 3),
+            "fill_ratio": round(float(len(self.game.snake)) / float(board_cells), 4),
+            "step_count": int(self.game.step_count),
+            "steps_without_food": int(self.game.steps_without_food),
+            "hunger_budget": int(round(safe_hunger_budget_for(self.game.score, board_size))),
+            "direction": int(self.game.direction),
+            "snake": [{"x": x, "y": y} for x, y in self.game.snake],
+            "food": {"x": self.game.food[0], "y": self.game.food[1]},
+            "eaten_food_trail": [{"x": x, "y": y} for x, y in self.game.eaten_food_trail],
+            "recent_steps": self._recent_unique_death_steps(limit=8),
         }
 
     def _reset_decision_stats(self) -> None:
@@ -1323,14 +1552,22 @@ class SnakeWebBackend:
             "mode": self.mode,
             "board_size": int(self.game.board_size),
             "smart_model": self.smart_agent.model_path.name if self.smart_agent.model_path else "",
-            "speed": self.speed,
+            "speed": int(self.speed),
+            "speed_preset_version": SPEED_PRESET_VERSION,
             "ppo_multiboard": self.ppo_multiboard,
+            "weight_files": dict(self.active_weight_files),
         }
 
     def _save_active_context(self) -> None:
         if not self.persistence_enabled:
             return
-        write_json_atomic(ACTIVE_CONTEXT_PATH, self._active_context_payload())
+        payload = self._active_context_payload()
+        cache_key = (str(ACTIVE_CONTEXT_PATH), payload)
+        if self._last_saved_active_context == cache_key and ACTIVE_CONTEXT_PATH.exists():
+            return
+        with self._storage_io_lock:
+            write_json_atomic(ACTIVE_CONTEXT_PATH, payload)
+        self._last_saved_active_context = cache_key
 
     def _load_active_context(self) -> bool:
         payload = None
@@ -1376,11 +1613,23 @@ class SnakeWebBackend:
             self.mode = "ai"
 
         try:
-            self.speed = int(payload.get("speed", self.speed))
+            preset_ver = int(payload.get("speed_preset_version", 1) or 1)
         except (TypeError, ValueError):
-            pass
+            preset_ver = 1
+        self.speed = coerce_speed_preset(
+            payload.get("speed", self.speed),
+            legacy=(preset_ver < SPEED_PRESET_VERSION),
+        )
 
         self.ppo_multiboard = bool(payload.get("ppo_multiboard", True))
+
+        weight_files = payload.get("weight_files")
+        if isinstance(weight_files, dict):
+            for kind in AGENT_KINDS:
+                fname = str(weight_files.get(kind, "")).strip()
+                if is_valid_checkpoint_filename(kind, fname):
+                    if fname == default_checkpoint_name(kind) or (RUNTIME_DIR / fname).exists():
+                        self.active_weight_files[kind] = fname
 
         self.agent = self._create_native_agent(self.agent_kind)
         self._reset_training_runner(self.game.board_size)
@@ -1418,6 +1667,7 @@ class SnakeWebBackend:
             "running": bool(self.running),
             "mode": str(self.mode),
             "speed": int(self.speed),
+            "speed_preset_version": SPEED_PRESET_VERSION,
             "live_reward": float(self.live_reward),
             "episode_reward": float(self.episode_reward),
             "last_action": int(self.last_action),
@@ -1466,7 +1716,14 @@ class SnakeWebBackend:
         self.training = False
         loaded_mode = str(payload.get("mode", self.mode))
         self.mode = "smart" if (loaded_mode == "smart" and self.smart_agent.loaded) else "ai"
-        self.speed = int(payload.get("speed", self.speed))
+        try:
+            preset_ver = int(payload.get("speed_preset_version", 1) or 1)
+        except (TypeError, ValueError):
+            preset_ver = 1
+        self.speed = coerce_speed_preset(
+            payload.get("speed", self.speed),
+            legacy=(preset_ver < SPEED_PRESET_VERSION),
+        )
         self.live_reward = float(payload.get("live_reward", 0.0))
         self.episode_reward = float(payload.get("episode_reward", 0.0))
         self.last_action = int(payload.get("last_action", 0))
@@ -1481,29 +1738,19 @@ class SnakeWebBackend:
     # ОПТИМИЗИРОВАННАЯ СЕРИАЛИЗАЦИЯ СТАТИСТИКИ (КОМПАКТНЫЙ JSON)
     # =========================================================================
     def _pack_aux_stats(self) -> dict[str, Any]:
+        self._sync_board_history()
         packed_choices = [CHOICE_TO_SYMBOL.get(x, x) for x in self.decision_stats["choices"]["recent"]]
         packed_steps = [STEP_TO_SYMBOL.get(x, x) for x in self.decision_stats["steps"]["recent"]]
         packed_deaths = [DEATH_TO_SYMBOL.get(x, x) for x in self.decision_stats["deaths"]["recent"]]
         
-        return {
+        packed_stats = {
             "ep": self.episode_counter,
             "bs": self.best_score,
             "bbs": {str(k): v for k, v in self.board_best_scores.items()},
             "fit": round(self.fitness_ema, 3),
-            "hist": [
-                [
-                    i.episode,
-                    i.score,
-                    i.steps,
-                    DEATH_TO_SYMBOL.get(i.reason, i.reason),
-                    round(i.fitness, 3),
-                    round(i.reward, 3),
-                    round(i.mutation, 4),
-                    round(i.loss, 4),
-                    i.best_score,
-                ]
-                for i in self.history
-            ],
+            "mb": bool(self.ppo_multiboard),
+            "hist": self._pack_history_items(self.history),
+            "bhist": {str(k): self._pack_history_items(v) for k, v in self.board_histories.items() if v},
             "ds": {
                 "c": {"a": self.decision_stats["choices"]["all"], "r": packed_choices},
                 "s": {"a": self.decision_stats["steps"]["all"], "r": packed_steps},
@@ -1512,6 +1759,13 @@ class SnakeWebBackend:
             "ag": self._agent_state_payload(),
             "rt": self._runtime_payload(),
         }
+        if self.board_eval_results:
+            packed_stats["ev"] = {
+                str(k): dict(v)
+                for k, v in self.board_eval_results.items()
+                if isinstance(v, dict)
+            }
+        return packed_stats
 
     def _unpack_aux_stats(self, payload: dict[str, Any], *, include_runtime: bool = False) -> None:
         if not isinstance(payload, dict):
@@ -1523,6 +1777,8 @@ class SnakeWebBackend:
         self.episode_counter = int(payload.get("ep", 0))
         self.best_score = int(payload.get("bs", 0))
         self.fitness_ema = float(payload.get("fit", 0.0))
+        if self.agent_kind == "ppo" and "mb" in payload:
+            self.ppo_multiboard = bool(payload.get("mb", True))
         
         self.board_best_scores = {}
         bbs = payload.get("bbs", {})
@@ -1544,37 +1800,27 @@ class SnakeWebBackend:
             )
         self._select_board_best_score()
         
-        self.history.clear()
-        for item in payload.get("hist", []):
-            try:
-                if isinstance(item, list) and len(item) >= 9:
-                    episode = int(item[0])
-                    score = int(item[1])
-                    steps = int(item[2])
-                    reason = SYMBOL_TO_DEATH.get(str(item[3]), str(item[3]))
-                    fitness = float(item[4])
-                    reward = float(item[5])
-                    mutation = float(item[6])
-                    loss = float(item[7])
-                    best_score = int(item[8])
-                else:
+        self.board_histories = {}
+        bhist = payload.get("bhist", {})
+        if isinstance(bhist, dict):
+            for key, raw_items in bhist.items():
+                try:
+                    board_size = int(key)
+                    if board_size not in BOARD_SIZES:
+                        continue
+                except (TypeError, ValueError):
                     continue
-                
-                self.history.append(EpisodeStats(
-                    episode=episode,
-                    score=score,
-                    reward=reward,
-                    mutation=mutation,
-                    fitness=fitness,
-                    steps=steps,
-                    best_score=best_score,
-                    reason=reason,
-                    loss=loss,
-                ))
-            except (KeyError, TypeError, ValueError, IndexError):
-                continue
-        if len(self.history) > HISTORY_LIMIT:
-            self.history = self.history[-HISTORY_LIMIT:]
+                unpacked = self._unpack_history_items(raw_items)
+                if unpacked:
+                    self.board_histories[board_size] = unpacked
+
+        if not self.board_histories:
+            legacy_items = self._unpack_history_items(payload.get("hist", []))
+            if legacy_items:
+                target_board = self._infer_legacy_history_board(legacy_items)
+                self.board_histories[target_board] = legacy_items
+
+        self._select_board_history()
 
         ds = payload.get("ds", {})
         self._reset_decision_stats()
@@ -1604,6 +1850,26 @@ class SnakeWebBackend:
         if deaths_total > 0 and self.episode_counter != deaths_total:
             self.episode_counter = deaths_total
 
+        self.board_eval_results = {}
+        ev_map = payload.get("ev", {})
+        expected_eval_kind = self._active_eval_kind()
+        if isinstance(ev_map, dict):
+            for key, raw_ev in ev_map.items():
+                if not isinstance(raw_ev, dict):
+                    continue
+                try:
+                    board_size = int(raw_ev.get("board_size", key))
+                except (TypeError, ValueError):
+                    continue
+                if board_size not in BOARD_SIZES:
+                    continue
+                if raw_ev.get("agent_kind") != expected_eval_kind:
+                    continue
+                entry = dict(raw_ev)
+                entry["board_size"] = board_size
+                self.board_eval_results[board_size] = entry
+        self._select_board_eval_result()
+
     def _aux_stats_payload(self) -> dict[str, Any]:
         return self._pack_aux_stats()
 
@@ -1611,21 +1877,74 @@ class SnakeWebBackend:
         self._unpack_aux_stats(payload, include_runtime=include_runtime)
     # =========================================================================
 
+    def _select_board_eval_result(self, board_size: int | None = None) -> None:
+        size = int(self.game.board_size if board_size is None else board_size)
+        entry = self.board_eval_results.get(size)
+        if isinstance(entry, dict) and entry.get("agent_kind") == self._active_eval_kind():
+            self.last_eval_result = dict(entry)
+        else:
+            self.last_eval_result = None
+
+    def _persist_active_eval_result(self, result: dict[str, Any]) -> None:
+        if not self.persistence_enabled:
+            return
+        self._sync_board_history()
+        stats_key = self._active_aux_stats_key()
+        board_key = str(int(result.get("board_size", self.game.board_size)))
+        self._wait_for_in_flight_save()
+        with self._storage_io_lock:
+            store = load_aux_stats_store()
+            models = store.setdefault("models", {})
+            if not isinstance(models, dict):
+                return
+            entry = models.get(stats_key)
+            if not isinstance(entry, dict):
+                entry = self._pack_aux_stats()
+                models[stats_key] = entry
+            ev_map = entry.get("ev")
+            if not isinstance(ev_map, dict):
+                ev_map = {}
+                entry["ev"] = ev_map
+            ev_map[board_key] = dict(result)
+            save_aux_stats_store(store)
+
+    def _record_eval_result(self, result: dict[str, Any]) -> None:
+        copied = dict(result)
+        board_size = int(copied.get("board_size", self.game.board_size))
+        self.last_eval_result = copied
+        self.board_eval_results[board_size] = dict(copied)
+        self._persist_active_eval_result(copied)
+
     def _reset_aux_stats(self) -> None:
         self.best_score = 0
         self.board_best_scores = {int(self.game.board_size): 0}
+        self.board_histories = {int(self.game.board_size): []}
         self.episode_counter = 0
         self.fitness_ema = 0.0
-        self.history.clear()
+        self._select_board_history()
         self._reset_decision_stats()
         self.last_death_snapshot = None
+        self.board_eval_results = {}
+        self.last_eval_result = None
+
+    def _wait_for_in_flight_save(self) -> None:
+        fut = self._save_future
+        if fut is not None and not fut.done():
+            try:
+                fut.result(timeout=10.0)
+            except Exception:
+                pass
 
     def _save_state(self) -> None:
+        self._pending_save = False
+        self._next_save_at = 0.0
+        self._wait_for_in_flight_save()
         self._save_active_context()
         payloads = self._capture_save_payloads()
         if payloads is None:
             return
-        self._write_save_payloads(*payloads)
+        self._write_save_payloads(*payloads, write_context=False)
+        self._pending_save = False
         self._next_save_at = 0.0
 
     def _clear_aux_stats_json(self) -> None:
@@ -1647,56 +1966,68 @@ class SnakeWebBackend:
         checkpoint_payload: dict[str, object],
         checkpoint_key: str,
         aux_payload: dict[str, object],
+        *,
+        agent_kind: str | None = None,
+        mode: str | None = None,
+        write_context: bool = True,
     ) -> None:
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        self._save_active_context()
-        tmp_ckpt = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
-        for attempt in range(4):
-            try:
-                torch.save(checkpoint_payload, tmp_ckpt)
-                tmp_ckpt.replace(checkpoint_path)
-                break
-            except OSError:
-                if attempt == 3:
-                    torch.save(checkpoint_payload, checkpoint_path)
-                else:
-                    time.sleep(0.03)
-        store = load_aux_stats_store()
-        models = store.setdefault("models", {})
-        if isinstance(models, dict):
-            if self.mode != "smart":
-                compact_model_stats(models, checkpoint_key, self.agent_kind)
-            models[checkpoint_key] = aux_payload
-            keep_keys = {
-                checkpoint_key,
-                model_stats_key(self.agent_kind),
-                checkpoint_path.stem,
-                self._active_aux_stats_key(),
-            }
-            # Сохраняем слоты статистики для ОБОИХ нативных режимов (dqn + ppo),
-            # чтобы при переключении режима не удалялись данные другого агента.
-            for native_kind in AGENT_KINDS:
-                keep_keys.add(checkpoint_path_for_agent(native_kind).stem)
-                keep_keys.add(model_stats_key(native_kind))
-            prune_model_stats_store(models, keep_keys=keep_keys, smart_limit=3)
-        save_aux_stats_store(store)
+        with self._storage_io_lock:
+            RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            if write_context:
+                self._save_active_context()
+            target_agent_kind = self.agent_kind if agent_kind is None else agent_kind
+            target_mode = self.mode if mode is None else mode
+            tmp_ckpt = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+            for attempt in range(4):
+                try:
+                    torch.save(checkpoint_payload, tmp_ckpt)
+                    tmp_ckpt.replace(checkpoint_path)
+                    break
+                except OSError:
+                    if attempt == 3:
+                        torch.save(checkpoint_payload, checkpoint_path)
+                    else:
+                        time.sleep(0.03)
+            store = load_aux_stats_store()
+            models = store.setdefault("models", {})
+            if isinstance(models, dict):
+                models[checkpoint_key] = aux_payload
+                keep_keys = {
+                    checkpoint_key,
+                    checkpoint_path.stem,
+                    self._active_aux_stats_key(),
+                }
+                # Сохраняем слоты статистики для ВСЕХ существующих файлов весов (dqn + ppo),
+                # чтобы переключение между вариантами не теряло историю и флаг Мульти-поле.
+                for native_kind in AGENT_KINDS:
+                    keep_keys.add(model_stats_key(native_kind))
+                    keep_keys.add(self._checkpoint_path(native_kind).stem)
+                    for item in list_weight_files(RUNTIME_DIR, native_kind):
+                        keep_keys.add(Path(str(item["name"])).stem)
+                prune_model_stats_store(models, keep_keys=keep_keys, smart_limit=3)
+            save_aux_stats_store(store)
 
     def _delete_active_model_storage(self) -> None:
+        self._wait_for_in_flight_save()
         checkpoint_path = self._checkpoint_path()
-        try:
-            checkpoint_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        store = load_aux_stats_store()
-        models = store.get("models", {})
-        if isinstance(models, dict):
-            for key in {
-                self._active_aux_stats_key(),
-                checkpoint_path.stem,
-                model_stats_key(self.agent_kind),
-            }:
-                models.pop(key, None)
-        save_aux_stats_store(store)
+        with self._storage_io_lock:
+            try:
+                checkpoint_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            store = load_aux_stats_store()
+            models = store.get("models", {})
+            if isinstance(models, dict):
+                drop_keys = {
+                    self._active_aux_stats_key(),
+                    checkpoint_path.stem,
+                }
+                if checkpoint_path.name == default_checkpoint_name(self.agent_kind):
+                    drop_keys.add(model_stats_key(self.agent_kind))
+                for key in drop_keys:
+                    models.pop(key, None)
+            save_aux_stats_store(store)
+        self._invalidate_weights_cache(self.agent_kind)
 
     def _schedule_save(self, *, urgent: bool = False) -> None:
         if self.persistence_enabled:
@@ -1709,18 +2040,32 @@ class SnakeWebBackend:
     def _submit_save_payloads(
         self,
         payloads: tuple[Path, dict[str, object], str, dict[str, object]],
+        *,
+        agent_kind: str | None = None,
+        mode: str | None = None,
+        write_context: bool = True,
     ) -> None:
         def _bg_save() -> None:
             try:
-                self._write_save_payloads(*payloads)
+                self._write_save_payloads(
+                    *payloads,
+                    agent_kind=agent_kind,
+                    mode=mode,
+                    write_context=write_context,
+                )
             finally:
                 self._save_in_flight = False
 
         try:
-            self._save_executor.submit(_bg_save)
+            self._save_future = self._save_executor.submit(_bg_save)
         except RuntimeError:
             self._save_in_flight = False
-            self._write_save_payloads(*payloads)
+            self._write_save_payloads(
+                *payloads,
+                agent_kind=agent_kind,
+                mode=mode,
+                write_context=write_context,
+            )
 
     def _flush_ppo_save_from_worker(self, agent_ref: DQNAgent | PPOAgent | None) -> bool:
         """Безопасное сохранение PPO из ppo_thread между optimize() без блокировки _simulation_loop."""
@@ -1819,7 +2164,9 @@ class SnakeWebBackend:
             self.agent = self._create_native_agent(self.agent_kind)
             self._store_active_agent_slot()
             self.board_best_scores = {int(self.game.board_size): 0}
+            self.board_histories = {int(self.game.board_size): []}
             self.best_score = 0
+            self._select_board_history()
             self._reset_environment_state()
             self._sync_network_source()
             return False
@@ -1857,6 +2204,7 @@ class SnakeWebBackend:
             self.mode = "ai"
             self.training = False
             self.running = False
+            self._sync_torch_threads()
             self._sync_network_source()
             if was_smart_mode:
                 current_board_size = self.game.board_size
@@ -1870,10 +2218,24 @@ class SnakeWebBackend:
         self._cancel_greedy_eval(clear_result=True)
         current_board_size = self.game.board_size
         self._sync_board_best_score()
+        self._sync_board_history()
         self._store_active_agent_slot()
         if self.mode != "smart":
-            self._save_state()
+            prev_agent_kind = self.agent_kind
+            prev_mode = self.mode
+            self._pending_save = False
+            self._next_save_at = 0.0
+            payloads = self._capture_save_payloads()
+            if payloads is not None:
+                self._save_in_flight = True
+                self._submit_save_payloads(
+                    payloads,
+                    agent_kind=prev_agent_kind,
+                    mode=prev_mode,
+                    write_context=False,
+                )
         self.agent_kind = agent_kind
+        self._sync_torch_threads()
         key = self._agent_cache_key(self.agent_kind)
         loaded = False
         with self.agent_slot_lock:
@@ -1897,29 +2259,318 @@ class SnakeWebBackend:
                     loaded_checkpoint=loaded,
                 )
 
-        self._reset_training_runner(current_board_size)
         self.game = SnakeEnv(board_size=current_board_size)
         self._select_board_best_score(current_board_size)
+        self._select_board_history(current_board_size)
         stats_store = load_aux_stats_store()
         stats_models = stats_store.get("models", {}) if isinstance(stats_store, dict) else {}
         stats_payload = None
         if isinstance(stats_models, dict):
-            checkpoint_key = checkpoint_path_for_agent(self.agent_kind).stem
-            stats_payload = stats_models.get(checkpoint_key)
-            if not isinstance(stats_payload, dict):
+            active_ckpt = self._checkpoint_path(self.agent_kind)
+            stats_payload = stats_models.get(active_ckpt.stem)
+            if not isinstance(stats_payload, dict) and active_ckpt.name == default_checkpoint_name(self.agent_kind):
                 stats_payload = stats_models.get(model_stats_key(self.agent_kind))
         if isinstance(stats_payload, dict):
             self._load_aux_stats_payload(stats_payload)
         else:
             self._reset_aux_stats()
 
+        self._reset_training_runner(current_board_size)
+        self.mode = "ai"
+        self.training = False
+        self.running = False
+        self._sync_network_source()
+        self.fitness_ema = 0.0
+        self._reset_environment_state()
+        return True, "ok"
+
+    def _load_weight_file_for_active_agent(
+        self,
+        target_filename: str,
+        *,
+        stats_store: dict[str, Any] | None = None,
+    ) -> None:
+        self._cancel_greedy_eval(clear_result=True)
+        current_board_size = int(self.game.board_size)
+        self.active_weight_files[self.agent_kind] = target_filename
+        target_ckpt = self._checkpoint_path(self.agent_kind)
+        loaded = False
+        if self.agent_kind == "ppo" and isinstance(self.agent, PPOAgent) and target_ckpt.exists():
+            try:
+                loaded = self._load_agent_checkpoint_into(self.agent, self.agent_kind, target_ckpt)
+            except Exception:
+                loaded = False
+        if not loaded:
+            self.agent = self._create_native_agent(self.agent_kind)
+            try:
+                loaded = self._load_agent_checkpoint_into(self.agent, self.agent_kind, target_ckpt)
+            except Exception:
+                loaded = False
+        self._store_active_agent_slot(loaded_checkpoint=loaded)
+
+        active_store = stats_store if isinstance(stats_store, dict) else load_aux_stats_store()
+        stats_models = active_store.get("models", {}) if isinstance(active_store, dict) else {}
+        stats_payload = None
+        if isinstance(stats_models, dict):
+            ckpt_path = self._checkpoint_path(self.agent_kind)
+            stats_payload = stats_models.get(ckpt_path.stem)
+            if not isinstance(stats_payload, dict) and ckpt_path.name == default_checkpoint_name(self.agent_kind):
+                stats_payload = stats_models.get(model_stats_key(self.agent_kind))
+        if isinstance(stats_payload, dict):
+            self._load_aux_stats_payload(stats_payload)
+        else:
+            self._reset_aux_stats()
+
+        self._reset_decision_stats() if not isinstance(stats_payload, dict) else None
+        self.game = SnakeEnv(board_size=current_board_size)
+        self._select_board_best_score(current_board_size)
+        self._select_board_history(current_board_size)
+        self._select_board_eval_result(current_board_size)
+        self._reset_training_runner(current_board_size)
         self.mode = "ai"
         self.training = False
         self.running = False
         self.fitness_ema = 0.0
-        self._cancel_greedy_eval(clear_result=True)
+        self._sync_network_source()
         self._reset_environment_state()
-        self._schedule_save(urgent=True)
+        self._invalidate_weights_cache(self.agent_kind)
+
+    def _set_weight_file(self, filename: str) -> tuple[bool, str]:
+        if self.mode == "smart":
+            return False, "В режиме Zmey-smart используется модель .h5"
+        target_name = str(filename or "").strip()
+        if not is_valid_checkpoint_filename(self.agent_kind, target_name):
+            return False, "Некорректный файл весов"
+        if target_name != default_checkpoint_name(self.agent_kind) and not (RUNTIME_DIR / target_name).exists():
+            return False, "Файл весов не найден"
+        if target_name == self._checkpoint_path().name:
+            return True, "ok"
+        self._save_state()
+        self._load_weight_file_for_active_agent(target_name)
+        return True, "ok"
+
+    def _create_weight_file(
+        self,
+        raw_name: str,
+        *,
+        copy_current: bool = False,
+        source_filename: str | None = None,
+        multiboard: bool | None = None,
+    ) -> tuple[bool, str]:
+        if self.mode == "smart":
+            return False, "В режиме Zmey-smart используется модель .h5"
+        new_filename = checkpoint_filename_for_slug(self.agent_kind, raw_name)
+        if new_filename is None:
+            return False, "Введите корректное имя файла"
+        target_path = RUNTIME_DIR / new_filename
+        if target_path.exists() or new_filename == self._checkpoint_path().name:
+            return False, "Файл весов с таким именем уже существует"
+
+        source_name = str(source_filename or "").strip()
+        if copy_current and source_name and source_name != self._checkpoint_path().name:
+            if not is_valid_checkpoint_filename(self.agent_kind, source_name):
+                return False, "Некорректный исходный файл весов"
+            source_path = RUNTIME_DIR / source_name
+            if not source_path.exists() and source_name != default_checkpoint_name(self.agent_kind):
+                return False, "Исходный файл весов не найден"
+            self._save_state()
+            with self._storage_io_lock:
+                RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+                if source_path.exists():
+                    shutil.copy2(source_path, target_path)
+                store = load_aux_stats_store()
+                models = store.get("models", {})
+                if isinstance(models, dict):
+                    src_stats = models.get(Path(source_name).stem)
+                    if not isinstance(src_stats, dict) and source_name == default_checkpoint_name(self.agent_kind):
+                        src_stats = models.get(model_stats_key(self.agent_kind))
+                    new_stem = Path(new_filename).stem
+                    if isinstance(src_stats, dict):
+                        cloned_stats = json.loads(json.dumps(src_stats))
+                        if self.agent_kind == "ppo" and multiboard is not None:
+                            cloned_stats["mb"] = bool(multiboard)
+                        models[new_stem] = cloned_stats
+                        save_aux_stats_store(store)
+                    elif self.agent_kind == "ppo" and multiboard is not None:
+                        models[new_stem] = {"mb": bool(multiboard)}
+                        save_aux_stats_store(store)
+            self._load_weight_file_for_active_agent(new_filename, stats_store=store)
+            if self.agent_kind == "ppo" and multiboard is not None and self.ppo_multiboard != bool(multiboard):
+                self.ppo_multiboard = bool(multiboard)
+                self._reset_training_runner(int(self.game.board_size))
+            if not source_path.exists():
+                self._save_state()
+            self._invalidate_weights_cache(self.agent_kind)
+            return True, "ok"
+
+        self._save_state()
+        self.active_weight_files[self.agent_kind] = new_filename
+        self._cancel_greedy_eval(clear_result=False)
+        self.running = False
+        self.training = False
+        self.mode = "ai"
+        board_size = int(self.game.board_size)
+
+        if not copy_current:
+            self.agent = self._create_native_agent(self.agent_kind)
+            self._store_active_agent_slot(loaded_checkpoint=False)
+            self._reset_aux_stats()
+            if self.agent_kind == "ppo" and multiboard is not None:
+                self.ppo_multiboard = bool(multiboard)
+            self._reset_training_runner(board_size)
+            self._reset_environment_state()
+        else:
+            if isinstance(self.agent, PPOAgent):
+                with self.agent_lock:
+                    self.agent.clear_rollout()
+            self._store_active_agent_slot(loaded_checkpoint=True)
+            if self.agent_kind == "ppo" and multiboard is not None:
+                self.ppo_multiboard = bool(multiboard)
+            self._reset_training_runner(board_size)
+            self._reset_environment_state()
+
+        self._sync_network_source()
+        self._save_state()
+        self._invalidate_weights_cache(self.agent_kind)
+        return True, "ok"
+
+    def _rename_weight_file(self, old_filename: str, new_raw_name: str) -> tuple[bool, str]:
+        if self.mode == "smart":
+            return False, "В режиме Zmey-smart используется модель .h5"
+        source_name = str(old_filename or "").strip()
+        if not is_valid_checkpoint_filename(self.agent_kind, source_name):
+            return False, "Некорректный исходный файл весов"
+        default_name = default_checkpoint_name(self.agent_kind)
+        if source_name == default_name:
+            return False, "Базовый файл весов нельзя переименовать"
+
+        new_filename = checkpoint_filename_for_slug(self.agent_kind, new_raw_name)
+        if new_filename is None:
+            return False, "Введите корректное имя файла"
+        if new_filename == source_name:
+            return True, "ok"
+
+        source_path = RUNTIME_DIR / source_name
+        target_path = RUNTIME_DIR / new_filename
+        is_active = source_name == self._checkpoint_path().name
+        if not is_active and not source_path.exists():
+            return False, "Файл весов не найден"
+        if target_path.exists() or new_filename == self._checkpoint_path().name:
+            return False, "Файл весов с таким именем уже существует"
+
+        self._cancel_greedy_eval(clear_result=False)
+        self.running = False
+        self.training = False
+        if is_active:
+            if self._pending_save or not source_path.exists():
+                self._save_state()
+            else:
+                self._wait_for_in_flight_save()
+        else:
+            self._wait_for_in_flight_save()
+
+        with self._storage_io_lock:
+            if source_path.exists():
+                source_path.replace(target_path)
+
+            store = load_aux_stats_store()
+            models = store.get("models", {})
+            if isinstance(models, dict):
+                old_key = Path(source_name).stem
+                new_key = Path(new_filename).stem
+                if old_key in models:
+                    models[new_key] = models.pop(old_key)
+                    save_aux_stats_store(store)
+
+        if is_active:
+            self.active_weight_files[self.agent_kind] = new_filename
+            self._save_active_context()
+        self._invalidate_weights_cache(self.agent_kind)
+        return True, "ok"
+
+    def _delete_weight_file(self, filename: str | None = None) -> tuple[bool, str]:
+        if self.mode == "smart":
+            return False, "В режиме Zmey-smart используется модель .h5"
+        target_name = str(filename).strip() if filename else self._checkpoint_path().name
+        if not is_valid_checkpoint_filename(self.agent_kind, target_name):
+            return False, "Некорректный файл весов"
+        default_name = default_checkpoint_name(self.agent_kind)
+        if target_name == default_name:
+            return False, "Базовый файл весов нельзя удалить"
+
+        is_active = target_name == self._checkpoint_path().name
+        if is_active:
+            self._cancel_greedy_eval(clear_result=True)
+            self.running = False
+            self.training = False
+        self._wait_for_in_flight_save()
+        target_path = RUNTIME_DIR / target_name
+        with self._storage_io_lock:
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            store = load_aux_stats_store()
+            models = store.get("models", {})
+            if isinstance(models, dict) and Path(target_name).stem in models:
+                models.pop(Path(target_name).stem, None)
+                save_aux_stats_store(store)
+        self._invalidate_weights_cache(self.agent_kind)
+
+        if is_active:
+            self._load_weight_file_for_active_agent(default_name, stats_store=store)
+        return True, "ok"
+
+    def _set_ppo_multiboard(self, enabled: bool, *, filename: str | None = None) -> tuple[bool, str]:
+        target_name = str(filename).strip() if filename else self._checkpoint_path("ppo").name
+        if not is_valid_checkpoint_filename("ppo", target_name):
+            return False, "Некорректный файл весов"
+        active_ppo_name = self._checkpoint_path("ppo").name
+        if target_name == active_ppo_name:
+            if self.ppo_multiboard != enabled:
+                self.ppo_multiboard = enabled
+                if self.agent_kind == "ppo":
+                    self._reset_training_runner(self.game.board_size)
+                    if isinstance(self.agent, PPOAgent):
+                        with self.agent_lock:
+                            self.agent.clear_rollout()
+                self._wait_for_in_flight_save()
+                with self._storage_io_lock:
+                    store = load_aux_stats_store()
+                    models = store.get("models", {})
+                    if isinstance(models, dict):
+                        stem = Path(active_ppo_name).stem
+                        entry = models.get(stem)
+                        if not isinstance(entry, dict) and active_ppo_name == default_checkpoint_name("ppo"):
+                            entry = models.get(model_stats_key("ppo"))
+                        if isinstance(entry, dict):
+                            entry["mb"] = bool(enabled)
+                            save_aux_stats_store(store)
+                self._invalidate_weights_cache("ppo")
+                self._schedule_save(urgent=True)
+            return True, "ok"
+
+        default_ppo_name = default_checkpoint_name("ppo")
+        if target_name != default_ppo_name and not (RUNTIME_DIR / target_name).exists():
+            return False, "Файл весов не найден"
+        self._wait_for_in_flight_save()
+        with self._storage_io_lock:
+            store = load_aux_stats_store()
+            models = store.setdefault("models", {})
+            if isinstance(models, dict):
+                stem = Path(target_name).stem
+                entry = models.get(stem)
+                if not isinstance(entry, dict) and target_name == default_ppo_name:
+                    legacy = models.get(model_stats_key("ppo"))
+                    entry = legacy if isinstance(legacy, dict) else {}
+                    models[stem] = entry
+                if not isinstance(entry, dict):
+                    entry = {}
+                    models[stem] = entry
+                entry["mb"] = bool(enabled)
+                save_aux_stats_store(store)
+        self._invalidate_weights_cache("ppo")
         return True, "ok"
 
     def _set_board_size(self, board_size: int) -> tuple[bool, str]:
@@ -1929,6 +2580,7 @@ class SnakeWebBackend:
             return True, "ok"
         self.running = False
         self._sync_board_best_score()
+        self._sync_board_history()
         self.game = SnakeEnv(board_size=board_size)
         self._reset_training_runner(board_size)
         if isinstance(self.agent, PPOAgent):
@@ -1937,6 +2589,8 @@ class SnakeWebBackend:
                 self.agent.on_board_size_changed(board_size)
         self._cancel_greedy_eval(clear_result=True)
         self._select_board_best_score(board_size)
+        self._select_board_history(board_size)
+        self._select_board_eval_result(board_size)
         self._reset_environment_state()
         self._schedule_save(urgent=True)
         return True, "ok"
@@ -1944,6 +2598,7 @@ class SnakeWebBackend:
     def _cycle_board_size(self) -> tuple[bool, str]:
         self.running = False
         self._sync_board_best_score()
+        self._sync_board_history()
         current = BOARD_SIZES.index(self.game.board_size)
         next_board_size = BOARD_SIZES[(current + 1) % len(BOARD_SIZES)]
         return self._set_board_size(next_board_size)
@@ -1981,26 +2636,32 @@ class SnakeWebBackend:
                     w_in_h1 = w_h1_full[:, : len(input_values)]
                 else:
                     with agent._inference_lock:
-                        w_in_h1 = (
-                            net.hidden1_layer.weight.detach()[:, : len(input_values)].cpu().numpy().copy()
-                            if hasattr(net, "hidden1_layer")
-                            else None
-                        )
-                        w_h1_h2 = (
-                            net.hidden2_layer.weight.detach().cpu().numpy().copy()
-                            if (hasattr(net, "hidden1_layer") and hasattr(net, "hidden2_layer"))
-                            else None
-                        )
-                        w_out = (
-                            net.output.weight.detach().cpu().numpy().copy()
-                            if hasattr(net, "output")
-                            else None
-                        )
-                        w_val = (
-                            net.value_head.weight.detach().cpu().numpy().copy()
-                            if hasattr(net, "value_head")
-                            else None
-                        )
+                        if hasattr(net, "fuse"):
+                            w_in_h1 = net.fuse[0].weight.detach()[:, : len(input_values)].cpu().numpy().copy()
+                            w_h1_h2 = net.actor[0].weight.detach().cpu().numpy().copy()
+                            w_out = net.actor[2].weight.detach().cpu().numpy().copy()
+                            w_val = net.critic[2].weight.detach().cpu().numpy().copy()
+                        else:
+                            w_in_h1 = (
+                                net.hidden1_layer.weight.detach()[:, : len(input_values)].cpu().numpy().copy()
+                                if hasattr(net, "hidden1_layer")
+                                else None
+                            )
+                            w_h1_h2 = (
+                                net.hidden2_layer.weight.detach().cpu().numpy().copy()
+                                if (hasattr(net, "hidden1_layer") and hasattr(net, "hidden2_layer"))
+                                else None
+                            )
+                            w_out = (
+                                net.output.weight.detach().cpu().numpy().copy()
+                                if hasattr(net, "output")
+                                else None
+                            )
+                            w_val = (
+                                net.value_head.weight.detach().cpu().numpy().copy()
+                                if hasattr(net, "value_head")
+                                else None
+                            )
 
                 if w_in_h1 is not None:
                     input_hidden1_connections = build_connection_payload(
@@ -2241,7 +2902,7 @@ class SnakeWebBackend:
         if self.mode != "smart":
             raw_best_fitness = float(getattr(self.agent, "best_fitness", 0.0))
             best_fitness = raw_best_fitness if np.isfinite(raw_best_fitness) else 0.0
-        score_window_size = average_score_window(self.episode_counter, len(self.history))
+        score_window_size = average_score_window(max(self.episode_counter, len(self.history)), len(self.history))
         recent_scores = [float(item.score) for item in self.history[-score_window_size:]] if score_window_size else []
         average_score_100 = sum(recent_scores) / len(recent_scores) if recent_scores else 0.0
         is_dqn = self.agent_kind == "dqn" and self.mode != "smart"
@@ -2283,6 +2944,16 @@ class SnakeWebBackend:
             "best_fill_ratio": float(getattr(self.agent, "best_fill_ratio", 0.0)) if is_ppo else 0.0,
             "effective_tail_bias": float(self.agent.effective_tail_bias()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
             "eval_running": bool(self._eval_running),
+            "eval_progress": (
+                dict(self._eval_progress)
+                if (
+                    self._eval_running
+                    and isinstance(self._eval_progress, dict)
+                    and self._eval_progress.get("agent_kind") == self._active_eval_kind()
+                    and int(self._eval_progress.get("board_size", 0)) == int(self.game.board_size)
+                )
+                else None
+            ),
             "last_eval_result": (
                 dict(self.last_eval_result)
                 if (
@@ -2319,6 +2990,8 @@ class SnakeWebBackend:
             "device_mode": self.device_mode,
             "agent_kind": self.agent_kind,
             "network_source": self.network_source,
+            "boot_id": self.boot_id,
+            "restart_pending": self.restart_pending,
             "frame_id": self.frame_id,
             "running": self.running,
             "training": self.training,
@@ -2327,6 +3000,7 @@ class SnakeWebBackend:
             "visual_speed": self._visual_speed(),
             "ppo_multiboard": self.ppo_multiboard,
             "ppo_multiboard_summary": self._ppo_multiboard_summary(),
+            "weights": self._weights_payload(),
             "last_action": self.last_action,
             "last_action_random": self.last_action_random,
             "last_greedy_action": self.last_greedy_action,
@@ -2381,12 +3055,14 @@ class SnakeWebBackend:
             if self._last_frame_payload is not None:
                 return dict(self._last_frame_payload)
             return {
+                "boot_id": self.boot_id,
                 "frame_id": self.frame_id,
                 "backend_busy": True,
                 "running": self.running,
                 "training": self.training,
                 "mode": self.mode,
                 "speed": self.speed,
+                "speed_preset": dict(self._speed_preset()),
                 "visual_speed": self._visual_speed(),
                 "game": {
                     "size": self.game.board_size,
@@ -2421,6 +3097,7 @@ class SnakeWebBackend:
             payload["backend_busy"] = True
             return payload
         return {
+            "boot_id": self.boot_id,
             "frame_id": self.frame_id, "backend_busy": True, "running": self.running,
             "training": self.training, "mode": self.mode, "speed": self.speed,
             "game": {"size": self.game.board_size, "score": self.game.score, "step_count": self.game.step_count},
@@ -2485,6 +3162,7 @@ class SnakeWebBackend:
                 "agent_kind": self.agent_kind,
                 "available_agent_kinds": list(AGENT_KINDS),
                 "agent_slots": self._agent_slots_payload(),
+                "boot_id": self.boot_id,
                 "restart_pending": self.restart_pending,
                 "network_source": self.network_source,
                 "frame_id": self.frame_id,
@@ -2500,6 +3178,7 @@ class SnakeWebBackend:
                 "training": self.training,
                 "mode": self.mode,
                 "speed": self.speed,
+                "speed_preset": dict(self._speed_preset()),
                 "visual_speed": self._visual_speed(),
                 "last_action": self.last_action,
                 "last_action_random": self.last_action_random,
@@ -2510,6 +3189,7 @@ class SnakeWebBackend:
                 "persistence_enabled": self.persistence_enabled,
                 "ppo_multiboard": self.ppo_multiboard,
                 "ppo_multiboard_summary": self._ppo_multiboard_summary(),
+                "weights": self._weights_payload(),
                 "game": {
                     "size": self.game.board_size,
                     "score": self.game.score,
@@ -2571,6 +3251,7 @@ class SnakeWebBackend:
         self._eval_generation += 1
         self._eval_cancel_event.set()
         self._eval_running = False
+        self._eval_progress = None
         if clear_result:
             self.last_eval_result = None
 
@@ -2579,6 +3260,7 @@ class SnakeWebBackend:
         episodes: int | None = None,
         *,
         cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any] | None:
         """Выполняет честную жадную оценку (pure policy, bias=0.0 для PPO) без влияния на обучение."""
         with self.lock:
@@ -2605,6 +3287,9 @@ class SnakeWebBackend:
                     conv1_channels=self.agent.conv1_channels,
                     conv2_channels=self.agent.conv2_channels,
                     map_feat_size=self.agent.map_feat_size,
+                    gru_dim=self.agent.gru_dim,
+                    stride1=self.agent.stride1,
+                    resblocks=self.agent.resblocks,
                     hidden1=self.agent.hidden1,
                     hidden2=self.agent.hidden2,
                     tail_blocked_logit_bias=0.0,
@@ -2624,38 +3309,174 @@ class SnakeWebBackend:
 
         started_at = time.perf_counter()
         victory_score = board_size * board_size - 3
-        max_steps_cap = board_size * board_size * 80
+        max_steps_cap = board_size * board_size * 100
         scores: list[int] = []
         wins = 0
         completed_eps = 0
 
-        for _ in range(target_episodes):
-            if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
-                return None
-            env = SnakeEnv(board_size=board_size)
-            env.reset(return_obs=False)
-            while not env.done and env.step_count < max_steps_cap:
+        def _emit_progress(
+            completed: int,
+            current_ep: int,
+            current_score: int,
+            wins_now: int,
+            avg_now: float,
+            pct: float,
+            *,
+            batched: bool,
+        ) -> None:
+            if progress_callback is None:
+                return
+            progress_callback({
+                "agent_kind": eval_kind,
+                "board_size": board_size,
+                "completed_episodes": int(completed),
+                "total_episodes": int(target_episodes),
+                "current_episode": int(current_ep),
+                "current_score": int(current_score),
+                "victory_score": int(victory_score),
+                "victories": int(wins_now),
+                "avg_score": round(float(avg_now), 1),
+                "progress_pct": round(max(0.0, min(100.0, float(pct))), 1),
+                "elapsed_s": round(max(0.0, time.perf_counter() - started_at), 1),
+                "batched": bool(batched),
+            })
+
+        last_progress_at = started_at
+        if eval_kind == "ppo":
+            n_slots = min(target_episodes, 20)
+            eval_runner = ParallelPPORunner(
+                n_slots,
+                board_size,
+                env_factory=lambda b: SnakeEnv(board_size=b),
+                replay_env_count=0,
+                gru_dim=eval_agent.gru_dim,
+            )
+            started = n_slots
+            active = [True] * n_slots
+            _emit_progress(0, n_slots, 0, 0, 0.0, 0.0, batched=True)
+
+            with torch.inference_mode():
+                while completed_eps < target_episodes:
+                    if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        return None
+                    active_indices = [i for i in range(n_slots) if active[i]]
+                    if not active_indices:
+                        break
+                    states, maps_nhwc = eval_runner._fill_batch_obs_nhwc(eval_agent)
+                    if len(active_indices) == n_slots:
+                        sig_t = torch.from_numpy(states)
+                        map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2)
+                        logits_t, _, h_next = eval_agent.inference_net.forward_step(sig_t, map_t, eval_runner.h_states)
+                        eval_runner.h_states.copy_(h_next)
+                    else:
+                        idx_np = np.asarray(active_indices, dtype=np.int64)
+                        idx_t = torch.from_numpy(idx_np)
+                        sig_t = torch.from_numpy(states[idx_np])
+                        map_t = torch.from_numpy(maps_nhwc[idx_np]).permute(0, 3, 1, 2)
+                        logits_t, _, h_next = eval_agent.inference_net.forward_step(
+                            sig_t, map_t, eval_runner.h_states[:, idx_t, :]
+                        )
+                        eval_runner.h_states[:, idx_t, :] = h_next
+
+                    logits_np_batch = logits_t.detach().cpu().numpy().astype(np.float32)
+                    ep_finished_tick = False
+                    for pos, i in enumerate(active_indices):
+                        env = eval_runner.envs[i]
+                        sig_np = states[i]
+                        logits_np = logits_np_batch[pos]
+                        masked_np = eval_agent._masked_policy_logits_np(logits_np, sig_np)
+                        probs_np = eval_agent._softmax_np(masked_np)
+                        h_ratio = float(env.steps_without_food) / max(
+                            1.0, float(safe_hunger_budget_for(env.score, env.board_size))
+                        )
+                        act, _, _ = eval_agent._pick_eval_action(probs_np, sig_np, masked_np, hunger_ratio=h_ratio)
+                        env.step(relative_to_absolute(env.direction, act), return_obs=False)
+                        if env.done or env.step_count >= max_steps_cap:
+                            completed_eps += 1
+                            scores.append(int(env.score))
+                            if env.last_reason == "victory":
+                                wins += 1
+                            ep_finished_tick = True
+                            if started < target_episodes:
+                                env.reset(return_obs=False)
+                                eval_runner.prev_actions[i] = -1
+                                eval_runner.h_states[:, i, :].zero_()
+                                started += 1
+                            else:
+                                active[i] = False
+                                eval_runner.prev_actions[i] = -1
+                                env.reset(return_obs=False)
+                        else:
+                            eval_runner.prev_actions[i] = act
+
+                    now = time.perf_counter()
+                    if ep_finished_tick or (now - last_progress_at) >= 0.25:
+                        last_progress_at = now
+                        active_scores = [int(eval_runner.envs[i].score) for i in range(n_slots) if active[i]]
+                        in_flight_frac = sum(
+                            min(0.99, float(sc) / float(max(1, victory_score))) for sc in active_scores
+                        )
+                        pct = (
+                            100.0
+                            if completed_eps >= target_episodes
+                            else min(99.9, 100.0 * (float(completed_eps) + in_flight_frac) / float(target_episodes))
+                        )
+                        cur_sc = (
+                            int(round(sum(active_scores) / len(active_scores)))
+                            if active_scores
+                            else (scores[-1] if scores else 0)
+                        )
+                        avg_now = float(sum(scores)) / float(len(scores)) if scores else 0.0
+                        _emit_progress(
+                            completed_eps,
+                            min(target_episodes, completed_eps + len(active_scores)),
+                            cur_sc,
+                            wins,
+                            avg_now,
+                            pct,
+                            batched=True,
+                        )
+        else:
+            _emit_progress(0, 1, 0, 0, 0.0, 0.0, batched=False)
+            for ep_idx in range(target_episodes):
                 if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
                     return None
-                if eval_kind == "ppo":
-                    sig = env.get_ppo_signals()
-                    ego = env.get_egocentric_map(eval_agent.map_size)
-                    h_ratio = float(env.steps_without_food) / max(
-                        1.0, float(safe_hunger_budget_for(env.score, env.board_size))
-                    )
-                    act, _, _, _ = eval_agent.select_showcase_action(sig, ego_map=ego, hunger_ratio=h_ratio)
-                elif eval_kind == "smart":
-                    act, _, _, _ = eval_agent.select_action(env)
-                else:
-                    sig = env.get_observation_grid()
-                    act, _, _, _ = eval_agent.select_best_action(sig)
-                env.step(relative_to_absolute(env.direction, act), return_obs=False)
-            if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
-                return None
-            completed_eps += 1
-            scores.append(int(env.score))
-            if env.last_reason == "victory":
-                wins += 1
+                env = SnakeEnv(board_size=board_size)
+                env.reset(return_obs=False)
+                while not env.done and env.step_count < max_steps_cap:
+                    if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        return None
+                    if eval_kind == "smart":
+                        act, _, _, _ = eval_agent.select_action(env)
+                    else:
+                        sig = env.get_observation_grid()
+                        act, _, _, _ = eval_agent.select_best_action(sig)
+                    env.step(relative_to_absolute(env.direction, act), return_obs=False)
+                    if env.step_count % 32 == 0:
+                        now = time.perf_counter()
+                        if (now - last_progress_at) >= 0.25:
+                            last_progress_at = now
+                            in_flight = min(0.99, float(env.score) / float(max(1, victory_score)))
+                            pct = min(99.9, 100.0 * (float(completed_eps) + in_flight) / float(target_episodes))
+                            avg_now = float(sum(scores)) / float(len(scores)) if scores else 0.0
+                            _emit_progress(completed_eps, ep_idx + 1, int(env.score), wins, avg_now, pct, batched=False)
+                if self.stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    return None
+                completed_eps += 1
+                scores.append(int(env.score))
+                if env.last_reason == "victory":
+                    wins += 1
+                last_progress_at = time.perf_counter()
+                avg_now = float(sum(scores)) / float(len(scores)) if scores else 0.0
+                _emit_progress(
+                    completed_eps,
+                    ep_idx + 1,
+                    int(env.score),
+                    wins,
+                    avg_now,
+                    100.0 * float(completed_eps) / float(target_episodes),
+                    batched=False,
+                )
 
         elapsed_s = max(0.01, time.perf_counter() - started_at)
         avg_score = float(sum(scores)) / float(len(scores)) if scores else 0.0
@@ -2686,32 +3507,67 @@ class SnakeWebBackend:
         cancel_event = threading.Event()
         self._eval_cancel_event = cancel_event
         self._eval_running = True
+        board_size = int(self.game.board_size)
+        eval_kind = self._active_eval_kind()
+        target_eps = max(1, min(50, int(episodes) if episodes is not None else (20 if board_size <= 20 else 10)))
+        self._eval_progress = {
+            "agent_kind": eval_kind,
+            "board_size": board_size,
+            "completed_episodes": 0,
+            "total_episodes": target_eps,
+            "current_episode": min(target_eps, 20) if eval_kind == "ppo" else 1,
+            "current_score": 0,
+            "victory_score": board_size * board_size - 3,
+            "victories": 0,
+            "avg_score": 0.0,
+            "progress_pct": 0.0,
+            "elapsed_s": 0.0,
+            "batched": eval_kind == "ppo",
+        }
+
+        def _on_progress(progress: dict[str, Any]) -> None:
+            with self.lock:
+                if gen == self._eval_generation and not cancel_event.is_set() and self._eval_running:
+                    self._eval_progress = progress
+                    self._update_frame_cache()
+
         if sync:
             try:
-                res = self._run_greedy_eval_sync(episodes=episodes, cancel_event=cancel_event)
+                res = self._run_greedy_eval_sync(
+                    episodes=episodes,
+                    cancel_event=cancel_event,
+                    progress_callback=_on_progress,
+                )
                 with self.lock:
                     if gen == self._eval_generation and not cancel_event.is_set():
                         if res is not None:
-                            self.last_eval_result = res
+                            self._record_eval_result(res)
                         self._eval_running = False
+                        self._eval_progress = None
                         self._update_frame_cache()
             except Exception:
                 with self.lock:
                     if gen == self._eval_generation:
                         self._eval_running = False
+                        self._eval_progress = None
                         self._update_frame_cache()
             return True
 
         def _worker() -> None:
             try:
-                res = self._run_greedy_eval_sync(episodes=episodes, cancel_event=cancel_event)
+                res = self._run_greedy_eval_sync(
+                    episodes=episodes,
+                    cancel_event=cancel_event,
+                    progress_callback=_on_progress,
+                )
                 with self.lock:
                     if gen == self._eval_generation and not cancel_event.is_set() and res is not None:
-                        self.last_eval_result = res
+                        self._record_eval_result(res)
             finally:
                 with self.lock:
                     if gen == self._eval_generation:
                         self._eval_running = False
+                        self._eval_progress = None
                         self._update_frame_cache()
 
         threading.Thread(target=_worker, daemon=True, name="snake-greedy-eval").start()
@@ -2721,7 +3577,9 @@ class SnakeWebBackend:
         light_state_commands = {
             "toggle_running", "toggle_training", "set_agent_kind", "set_mode",
             "set_smart_model", "set_board_size", "cycle_board_size",
-            "set_speed", "set_device", "set_ppo_multiboard", "reset_agent", "eval_greedy",
+            "set_speed", "set_device", "set_ppo_multiboard",
+            "set_weight_file", "create_weight_file", "rename_weight_file", "delete_weight_file",
+            "reset_agent", "eval_greedy",
             "restart_server", "shutdown_server",
         }
         if command in light_state_commands:
@@ -2733,122 +3591,181 @@ class SnakeWebBackend:
         command = str(payload.get("type", ""))
         value = payload.get("value")
 
+        # Ленивый импорт TensorFlow/Keras для Zmey-smart выполняем ДО захвата self.lock,
+        # чтобы не блокировать /api/state и SSE на время холодного старта TF.
+        if command == "set_mode" and value == "smart" and not self.smart_agent.loaded:
+            with self._smart_load_lock:
+                if not self.smart_agent.loaded:
+                    self.smart_agent.ensure_loaded()
+
         quick_training_toggle = command == "toggle_training"
         quick_running_stop = command == "toggle_running" and self.running
-        acquired = self.lock.acquire(timeout=0.5 if (quick_training_toggle or quick_running_stop) else -1)
-        if not acquired:
-            return {"ok": False, "error": "Backend busy", "busy": True}
+        ppo_pause_commands = {
+            "set_agent_kind",
+            "set_smart_model",
+            "set_board_size",
+            "cycle_board_size",
+            "set_ppo_multiboard",
+            "set_weight_file",
+            "create_weight_file",
+            "rename_weight_file",
+            "delete_weight_file",
+            "reset_agent",
+            "restart_server",
+            "shutdown_server",
+        }
+        pause_ctx = self._pause_ppo_worker() if command in ppo_pause_commands else nullcontext()
+        with pause_ctx:
+            acquired = self.lock.acquire(timeout=0.5 if (quick_training_toggle or quick_running_stop) else -1)
+            if not acquired:
+                return {"ok": False, "error": "Backend busy", "busy": True}
 
-        try:
-            if command == "toggle_running":
-                self.running = not self.running
-                if self.running and self.training and self.agent_kind == "ppo":
-                    self._ppo_wake_event.set()
-            elif command == "set_mode":
-                if self.training and self.agent_kind == "ppo":
-                    self.training = False
-                    with self._pause_ppo_worker():
-                        pass
-                # Загружаем Keras-модель лениво только при реальном переключении в режим smart
-                if value == "smart" and not self.smart_agent.loaded:
-                    self.smart_agent.ensure_loaded()
-                
-                if value == "smart" and not self.smart_agent.loaded:
-                    # Разрешаем выбор режима smart даже без модели для демонстрации
-                    # Но устанавливаем флаг что модель недоступна
-                    pass  # Продолжаем вместо возврата ошибки
-                
-                if value in {"ai", "smart"}:
-                    previous_mode = self.mode
-                    switching_agent_mode = {previous_mode, str(value)} <= {"ai", "smart"} and previous_mode != str(value)
-                    if switching_agent_mode:
-                        self._cancel_greedy_eval(clear_result=True)
-                    self.mode = str(value)
-                    self.training = False
-                    if value == "smart":
-                        self.running = bool(self.smart_agent.loaded)
-                        self.game = SnakeEnv(board_size=self.game.board_size)
-                        if not self._load_active_aux_stats():
-                            # У нового smart-слота ещё нет своей статистики — начинаем с нуля, не наследуя счётчик PPO/DQN
-                            self._reset_aux_stats()
-                        self.fitness_ema = 0.0
-                    elif value == "ai":
-                        self.game = SnakeEnv(board_size=self.game.board_size)
-                        self.running = True
-                        if switching_agent_mode and not self._load_active_aux_stats():
-                            self._reset_aux_stats()
-                    self.last_state = self._current_observation()
-                    _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
-            elif command == "set_agent_kind":
-                if not isinstance(value, str):
-                    return {"ok": False, "error": "Invalid agent kind"}
-                with self._pause_ppo_worker():
-                    ok, message = self._set_agent_kind(value)
-                if not ok:
-                    return {"ok": False, "error": message}
-            elif command == "set_smart_model":
-                if not isinstance(value, str):
-                    return {"ok": False, "error": "Invalid smart model"}
-                with self._pause_ppo_worker():
-                    ok, message = self._set_smart_model(value)
-                if not ok:
-                    return {"ok": False, "error": message}
-            elif command == "toggle_training":
-                if self.mode == "smart":
-                    return {"ok": False, "error": "Zmey-smart training is unavailable"}
-                next_training = bool(value) if isinstance(value, bool) else not self.training
-                if not next_training and self.training and self.agent_kind == "ppo":
-                    self.training = False
-                    with self._pause_ppo_worker():
-                        pass
-                else:
-                    self.training = next_training
-                self.mode = "ai"
-                if self.training:
-                    self.running = True
-                    if self.agent_kind == "ppo":
+            try:
+                if command == "toggle_running":
+                    self.running = not self.running
+                    if self.running and self.training and self.agent_kind == "ppo":
                         self._ppo_wake_event.set()
-            elif command == "set_board_size":
-                if isinstance(value, int) and value in BOARD_SIZES:
-                    with self._pause_ppo_worker():
-                        ok, message = self._set_board_size(value)
+                elif command == "set_mode":
+                    if self.training and self.agent_kind == "ppo":
+                        self.training = False
+                    # Загружаем Keras-модель лениво только при реальном переключении в режим smart
+                    if value == "smart" and not self.smart_agent.loaded:
+                        self.smart_agent.ensure_loaded()
+                    
+                    if value == "smart" and not self.smart_agent.loaded:
+                        # Разрешаем выбор режима smart даже без модели для демонстрации
+                        # Но устанавливаем флаг что модель недоступна
+                        pass  # Продолжаем вместо возврата ошибки
+                    
+                    if value in {"ai", "smart"}:
+                        previous_mode = self.mode
+                        switching_agent_mode = {previous_mode, str(value)} <= {"ai", "smart"} and previous_mode != str(value)
+                        if switching_agent_mode:
+                            self._cancel_greedy_eval(clear_result=True)
+                        self.mode = str(value)
+                        self.training = False
+                        if value == "smart":
+                            self.running = bool(self.smart_agent.loaded)
+                            self.game = SnakeEnv(board_size=self.game.board_size)
+                            if not self._load_active_aux_stats():
+                                # У нового smart-слота ещё нет своей статистики — начинаем с нуля, не наследуя счётчик PPO/DQN
+                                self._reset_aux_stats()
+                            self.fitness_ema = 0.0
+                        elif value == "ai":
+                            self.game = SnakeEnv(board_size=self.game.board_size)
+                            self.running = True
+                            if switching_agent_mode and not self._load_active_aux_stats():
+                                self._reset_aux_stats()
+                        self._sync_network_source()
+                        self.last_state = self._current_observation()
+                        _, self.last_q_values, _, self.last_greedy_action = self._select_current_action(self.last_state, False)
+                elif command == "set_agent_kind":
+                    if not isinstance(value, str):
+                        return {"ok": False, "error": "Invalid agent kind"}
+                    ok, message = self._set_agent_kind(value)
                     if not ok:
                         return {"ok": False, "error": message}
-            elif command == "cycle_board_size":
-                with self._pause_ppo_worker():
-                    self._cycle_board_size()
-            elif command == "set_speed":
-                if isinstance(value, int):
-                    self.speed = max(1, min(64, value))
-            elif command == "set_device":
-                if not isinstance(value, str):
-                    return {"ok": False, "error": "Invalid device value"}
-                ok, message = self._set_device_mode(value)
-                if not ok:
-                    return {"ok": False, "error": message}
-            elif command == "set_ppo_multiboard":
-                if not isinstance(value, bool):
-                    return {"ok": False, "error": "Value must be a boolean"}
-                if self.ppo_multiboard != value:
-                    with self._pause_ppo_worker():
-                        self.ppo_multiboard = value
+                elif command == "set_smart_model":
+                    if not isinstance(value, str):
+                        return {"ok": False, "error": "Invalid smart model"}
+                    ok, message = self._set_smart_model(value)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "toggle_training":
+                    if self.mode == "smart":
+                        return {"ok": False, "error": "Zmey-smart training is unavailable"}
+                    next_training = bool(value) if isinstance(value, bool) else not self.training
+                    if not next_training and self.training and self.agent_kind == "ppo":
+                        self.training = False
+                    else:
+                        self.training = next_training
+                    self.mode = "ai"
+                    self._sync_network_source()
+                    if self.training:
+                        self.running = True
                         if self.agent_kind == "ppo":
-                            self._reset_training_runner(self.game.board_size)
-                            if isinstance(self.agent, PPOAgent):
-                                with self.agent_lock:
-                                    self.agent.clear_rollout()
-            elif command == "eval_greedy":
-                episodes_val: int | None = None
-                sync_val = False
-                if isinstance(value, int):
-                    episodes_val = value
-                elif isinstance(value, dict):
-                    if isinstance(value.get("episodes"), int):
-                        episodes_val = int(value["episodes"])
-                    sync_val = bool(value.get("sync", False))
-                self._start_greedy_eval(episodes=episodes_val, sync=sync_val)
-            elif command == "reset_agent":
-                with self._pause_ppo_worker():
+                            self._ppo_wake_event.set()
+                elif command == "set_board_size":
+                    if isinstance(value, int) and value in BOARD_SIZES:
+                        ok, message = self._set_board_size(value)
+                        if not ok:
+                            return {"ok": False, "error": message}
+                elif command == "cycle_board_size":
+                    self._cycle_board_size()
+                elif command == "set_speed":
+                    if not isinstance(value, bool) and isinstance(value, (int, float)):
+                        self.speed = coerce_speed_preset(value, legacy=False)
+                elif command == "set_device":
+                    if not isinstance(value, str):
+                        return {"ok": False, "error": "Invalid device value"}
+                    ok, message = self._set_device_mode(value)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "set_ppo_multiboard":
+                    target_file: str | None = None
+                    if isinstance(value, bool):
+                        mb_enabled = value
+                    elif isinstance(value, dict) and isinstance(value.get("value"), bool):
+                        mb_enabled = bool(value["value"])
+                        if value.get("file"):
+                            target_file = str(value["file"])
+                    else:
+                        return {"ok": False, "error": "Value must be a boolean"}
+                    ok, message = self._set_ppo_multiboard(mb_enabled, filename=target_file)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "set_weight_file":
+                    if not isinstance(value, str):
+                        return {"ok": False, "error": "Invalid weight file"}
+                    ok, message = self._set_weight_file(value)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "create_weight_file":
+                    source_name: str | None = None
+                    multiboard_flag: bool | None = None
+                    if isinstance(value, str):
+                        raw_name, copy_flag = value, False
+                    elif isinstance(value, dict):
+                        raw_name = str(value.get("name", ""))
+                        copy_flag = bool(value.get("copy", False))
+                        if value.get("source"):
+                            source_name = str(value.get("source"))
+                        if isinstance(value.get("multiboard"), bool):
+                            multiboard_flag = bool(value.get("multiboard"))
+                    else:
+                        return {"ok": False, "error": "Invalid weight file options"}
+                    ok, message = self._create_weight_file(
+                        raw_name,
+                        copy_current=copy_flag,
+                        source_filename=source_name,
+                        multiboard=multiboard_flag,
+                    )
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "rename_weight_file":
+                    if not isinstance(value, dict):
+                        return {"ok": False, "error": "Invalid rename payload"}
+                    old_name = str(value.get("old_name", ""))
+                    new_name = str(value.get("new_name", ""))
+                    ok, message = self._rename_weight_file(old_name, new_name)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "delete_weight_file":
+                    target_name = str(value) if isinstance(value, str) else None
+                    ok, message = self._delete_weight_file(target_name)
+                    if not ok:
+                        return {"ok": False, "error": message}
+                elif command == "eval_greedy":
+                    episodes_val: int | None = None
+                    sync_val = False
+                    if isinstance(value, int):
+                        episodes_val = value
+                    elif isinstance(value, dict):
+                        if isinstance(value.get("episodes"), int):
+                            episodes_val = int(value["episodes"])
+                        sync_val = bool(value.get("sync", False))
+                    self._start_greedy_eval(episodes=episodes_val, sync=sync_val)
+                elif command == "reset_agent":
                     self._cancel_greedy_eval(clear_result=True)
                     if self.mode == "smart":
                         store = load_aux_stats_store()
@@ -2863,8 +3780,11 @@ class SnakeWebBackend:
                         self.fitness_ema = 0.0
                         self.best_score = 0
                         self.board_best_scores = {int(self.game.board_size): 0}
+                        self.board_histories = {int(self.game.board_size): []}
+                        self.board_eval_results = {}
+                        self.last_eval_result = None
                         self.episode_counter = 0
-                        self.history.clear()
+                        self._select_board_history()
                         self.training = False
                         self.running = False
                         self._reset_environment_state()
@@ -2880,42 +3800,45 @@ class SnakeWebBackend:
                         self.fitness_ema = 0.0
                         self.best_score = 0
                         self.board_best_scores = {board_size: 0}
+                        self.board_histories = {board_size: []}
+                        self.board_eval_results = {}
+                        self.last_eval_result = None
                         self.episode_counter = 0
-                        self.history.clear()
+                        self._select_board_history()
                         self.training = False
                         self.mode = "ai"
                         self.running = False
                         self._reset_environment_state()
                         self._save_state()
-            elif command in {"restart_server", "shutdown_server"}:
-                self.running = False
-                self.training = False
-                with self._pause_ppo_worker():
+                        self._invalidate_weights_cache(self.agent_kind)
+                elif command in {"restart_server", "shutdown_server"}:
+                    self.running = False
+                    self.training = False
                     self.restart_pending = command == "restart_server"
                     self.last_reason = "restart_pending" if command == "restart_server" else "shutdown_pending"
                     self.last_penalty_reasons = []
-                    self._save_active_context()
                     self._save_state()
-            else:
-                return {"ok": False, "error": f"Unknown command: {command}"}
+                    self._saved_for_shutdown = True
+                else:
+                    return {"ok": False, "error": f"Unknown command: {command}"}
 
-            if command in {
-                "set_agent_kind", "set_mode", "set_smart_model", "set_board_size",
-                "cycle_board_size", "set_speed", "reset_agent",
-                "restart_server", "shutdown_server", "set_ppo_multiboard",
-            }:
-                self._save_active_context()
-            self._update_frame_cache()
-            result = {
-                "ok": True,
-                "state": self._command_state_response(command),
-            }
-            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
-            if elapsed_ms >= SLOW_API_MS:
-                log_perf("slow_command", elapsed_ms, command=command, running=self.running, training=self.training)
-            return result
-        finally:
-            self.lock.release()
+                if command in {
+                    "set_agent_kind", "set_mode", "set_smart_model", "set_board_size",
+                    "cycle_board_size", "set_speed", "reset_agent", "set_ppo_multiboard",
+                    "set_weight_file", "create_weight_file", "rename_weight_file", "delete_weight_file",
+                }:
+                    self._save_active_context()
+                self._update_frame_cache()
+                result = {
+                    "ok": True,
+                    "state": self._command_state_response(command),
+                }
+                elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+                if elapsed_ms >= SLOW_API_MS:
+                    log_perf("slow_command", elapsed_ms, command=command, running=self.running, training=self.training)
+                return result
+            finally:
+                self.lock.release()
 
 def main() -> None:
     from web_api import main as api_main

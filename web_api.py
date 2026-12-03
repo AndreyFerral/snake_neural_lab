@@ -381,7 +381,7 @@ def main(
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.05)
     except KeyboardInterrupt:
         pass
     finally:
@@ -394,7 +394,7 @@ def main(
             except OSError: pass
             
     if restart_requested:
-        time.sleep(0.25)
+        time.sleep(0.05)
         if os.environ.get("SNAKE_RESTART_IN_PARENT") == "1":
             sys.exit(42)
         restart_backend_in_place(args)

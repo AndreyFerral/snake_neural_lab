@@ -16,7 +16,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import web_api
 import web_backend
-from backend_config import GLOBAL_SIGNAL_LABELS, PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_SIGNAL_LABELS
+from backend_config import (
+    GLOBAL_SIGNAL_LABELS,
+    PPO_MAP_CHANNELS,
+    PPO_MAP_SIZE,
+    PPO_SIGNAL_LABELS,
+    SPEED_PRESET_VERSION,
+    coerce_speed_preset,
+    get_speed_preset,
+)
 from dqn_agent import DQNAgent
 from ppo_agent import PPOAgent
 
@@ -53,7 +61,7 @@ class TestWebBackendAndApi(unittest.TestCase):
 
                 ppo = PPOAgent(device=torch.device("cpu"))
                 with torch.no_grad():
-                    ppo.online_net.hidden1_layer.weight.fill_(-0.2345)
+                    ppo.online_net.fuse[0].weight.fill_(-0.2345)
                 ppo_ckpt = ppo.export_checkpoint()
                 ppo_ckpt["arch_signature"] = web_backend.PPO_ARCH_SIGNATURE
                 torch.save(ppo_ckpt, tmp / "snake_ppo.pt")
@@ -65,7 +73,7 @@ class TestWebBackendAndApi(unittest.TestCase):
 
                 backend = web_backend.SnakeWebBackend(force_cpu=True)
                 try:
-                    ppo_w = float(backend.agent.online_net.hidden1_layer.weight[0, 0].detach())
+                    ppo_w = float(backend.agent.online_net.fuse[0].weight[0, 0].detach())
                     self.assertAlmostEqual(ppo_w, -0.2345, places=4)
                     ppo_snap = backend.state_snapshot(include_network=True, include_details=True)
                     ego_map = ppo_snap["network"]["ego_map"]
@@ -118,24 +126,27 @@ class TestWebBackendAndApi(unittest.TestCase):
 
                     # Changing board size clears PPO failure replay buffer and updates multi-board layout
                     self.assertTrue(backend.ppo_multiboard)
-                    self.assertEqual(backend._ppo_multiboard_summary(), "8×10 + 4×15 + 4×20")
+                    self.assertEqual(backend._ppo_multiboard_summary(), "16×10 + 8×15 + 8×20")
                     # Secondary-board completion must NOT leak into active board best_score or history
                     with backend.lock:
                         ep_before_mb = backend.episode_counter
                         best_before_mb = backend.best_score
+                        hist_len_before_mb = len(backend.history)
                         backend._record_training_completion(
                             {"score": 350, "step_count": 1200, "reason": "wall_collision", "board_size": 20},
                             update_death_snapshot=False,
                         )
                         self.assertEqual(backend.episode_counter, ep_before_mb)
                         self.assertEqual(backend.best_score, best_before_mb)
+                        self.assertEqual(len(backend.history), hist_len_before_mb)
                         self.assertEqual(backend.board_best_scores.get(20), 350)
+                        self.assertEqual([item.score for item in backend.board_histories.get(20, [])], [350])
 
                     res_board = backend.handle_command({"type": "set_board_size", "value": 15})
                     self.assertTrue(res_board["ok"])
                     self.assertEqual(len(backend.training_runner.failure_replay_buffer), 0)
                     self.assertEqual(len(backend.training_runner.endgame_failure_buffer), 0)
-                    self.assertEqual(backend._ppo_multiboard_summary(), "8×15 + 5×10 + 3×20")
+                    self.assertEqual(backend._ppo_multiboard_summary(), "16×15 + 10×10 + 6×20")
 
                     # Toggling Multi-Board off/on rebuilds runner and persists in active_context.json
                     res_mb_off = backend.handle_command({"type": "set_ppo_multiboard", "value": False})
@@ -210,7 +221,7 @@ class TestWebBackendAndApi(unittest.TestCase):
                     self.assertTrue(res_smart["ok"])
                     self.assertIn("state", res_smart)
                 finally:
-                    backend.shutdown(fast=True)
+                    backend.shutdown(fast=False)
             finally:
                 (
                     web_backend.RUNTIME_DIR,
@@ -280,6 +291,737 @@ class TestWebBackendAndApi(unittest.TestCase):
                     web_backend.PID_PATH,
                     web_backend.PERF_LOG_PATH,
                     web_api.STATIC_ROOT,
+                ) = orig_paths
+
+
+    def test_installed_runtime_ppo_v2_checkpoint_loads_cleanly(self) -> None:
+        ckpt_path = PROJECT_ROOT / ".runtime" / "snake_ppo.pt"
+        if not ckpt_path.exists():
+            self.skipTest("No .runtime/snake_ppo.pt present")
+        payload = torch.load(ckpt_path, map_location="cpu")
+        self.assertEqual(payload.get("arch_signature"), web_backend.PPO_ARCH_SIGNATURE)
+        agent = PPOAgent(device=torch.device("cpu"))
+        agent.import_checkpoint(payload)
+        if payload.get("polish_mode"):
+            self.assertTrue(agent.ema_active)
+            self.assertTrue(agent.polish_mode)
+        from snake_env import SnakeEnv
+        env = SnakeEnv(board_size=10)
+        sig = env.get_ppo_signals()
+        ego = env.get_egocentric_map(agent.map_size)
+        act, probs, _, greedy = agent.select_showcase_action(sig, ego_map=ego, hunger_ratio=0.0)
+        self.assertIn(act, (0, 1, 2))
+        self.assertIn(greedy, (0, 1, 2))
+        self.assertAlmostEqual(float(probs.sum()), 1.0, places=4)
+        snap = agent.snapshot(sig, ego_map=ego, use_inference_net=True)
+        self.assertEqual(snap["hidden1"].shape[0], agent.gru_dim)
+
+    def test_speed_presets_coercion_commands_and_legacy_migration(self) -> None:
+        self.assertEqual(coerce_speed_preset(1), 1)
+        self.assertEqual(coerce_speed_preset(5), 5)
+        self.assertEqual(coerce_speed_preset(0), 1)
+        self.assertEqual(coerce_speed_preset(-3), 1)
+        self.assertEqual(coerce_speed_preset("bad"), 2)
+        self.assertEqual(coerce_speed_preset(True), 2)
+
+        # Legacy 1..64 scale mapping
+        self.assertEqual(coerce_speed_preset(1, legacy=True), 1)
+        self.assertEqual(coerce_speed_preset(8, legacy=True), 2)
+        self.assertEqual(coerce_speed_preset(20, legacy=True), 3)
+        self.assertEqual(coerce_speed_preset(32, legacy=True), 4)
+        self.assertEqual(coerce_speed_preset(64, legacy=True), 5)
+        self.assertEqual(coerce_speed_preset(64), 5)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                # Legacy active_context without speed_preset_version: 8 -> 2
+                (tmp / "active_context.json").write_text(
+                    json.dumps({"agent_kind": "ppo", "mode": "ai", "board_size": 10, "speed": 8}),
+                    encoding="utf-8",
+                )
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertEqual(backend.speed, 2)
+                    self.assertEqual(backend._visual_speed(), get_speed_preset(2)["ai_fps"])
+
+                    # Switch to preset 5 (Турбо) and preset 4 (Макс) and check PPO training vs AI visual speed
+                    res_turbo = backend.handle_command({"type": "set_speed", "value": 5})
+                    self.assertTrue(res_turbo["ok"])
+                    self.assertEqual(backend.speed, 5)
+                    self.assertEqual(backend._visual_speed(), 60.0 if backend.training else 64.0)
+                    backend.training = True
+                    self.assertEqual(backend._visual_speed(), 60.0)
+                    res_max = backend.handle_command({"type": "set_speed", "value": 4})
+                    self.assertTrue(res_max["ok"])
+                    self.assertEqual(backend._visual_speed(), 36.0)
+                    backend.training = False
+
+                    # Switch to DQN and check burst sizes & dynamic 1-thread mode
+                    self.assertEqual(torch.get_num_threads(), web_backend._CPU_TORCH_THREADS)
+                    backend.handle_command({"type": "set_agent_kind", "value": "dqn"})
+                    self.assertEqual(torch.get_num_threads(), 1)
+                    self.assertEqual(backend._training_burst(), 16)
+                    backend.handle_command({"type": "set_speed", "value": 5})
+                    self.assertEqual(backend._training_burst(), 32)
+                    backend.handle_command({"type": "set_speed", "value": 1})
+                    self.assertEqual(backend._training_burst(), 1)
+                    self.assertEqual(backend._visual_speed(), 1.5)
+                    backend.handle_command({"type": "set_agent_kind", "value": "ppo"})
+                    self.assertEqual(torch.get_num_threads(), web_backend._CPU_TORCH_THREADS)
+                    backend.handle_command({"type": "set_agent_kind", "value": "dqn"})
+                    self.assertEqual(torch.get_num_threads(), 1)
+
+                    # Bool must be ignored cleanly
+                    backend.handle_command({"type": "set_speed", "value": 4})
+                    backend.handle_command({"type": "set_speed", "value": True})
+                    self.assertEqual(backend.speed, 4)
+
+                    saved_ctx = json.loads((tmp / "active_context.json").read_text(encoding="utf-8"))
+                    self.assertEqual(saved_ctx["speed"], 4)
+                    self.assertEqual(saved_ctx["speed_preset_version"], SPEED_PRESET_VERSION)
+                finally:
+                    backend.shutdown(fast=False)
+
+                # Reloading saved v2 context must keep preset 4 as 4 (not re-map legacy 4 -> 2)
+                backend2 = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertEqual(backend2.speed, 4)
+                    snap = backend2.state_snapshot(include_network=False, include_details=False)
+                    self.assertEqual(snap["speed"], 4)
+                    self.assertEqual(snap["speed_preset"]["key"], "max")
+                    self.assertEqual(snap["visual_speed"], 45.0)
+                finally:
+                    backend2.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_ai_mode_does_not_pollute_training_stats_and_enriches_outcome_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    # 1. PPO in AI mode (training_mode=False): death updates last_death_snapshot, NOT training stats
+                    backend.handle_command({"type": "set_agent_kind", "value": "ppo"})
+                    with backend.lock:
+                        backend.game.score = 15
+                        backend.game.snake = [(9, 0), (8, 0), (7, 0)]
+                        backend.game.direction = 1
+                        backend.game.food = (0, 9)
+                        backend.game._clear_observation_cache()
+                        # Make wall the only move or force wall death directly by forcing action in _finish_episode test:
+                        # Wait: in _perform_step, network might turn right instead of hitting wall. Let's box head in!
+                        # Put head at (9,0), body blocking (9,1) and wall on top/right -> ALL 3 relative moves are wall/body!
+                        backend.game.snake = [(9, 0), (8, 0), (8, 1), (9, 1), (9, 2)]
+                        backend.game.direction = 1
+                        backend.game._clear_observation_cache()
+                        backend._perform_step(training_mode=False)
+
+                    self.assertEqual(backend.episode_counter, 0)
+                    self.assertEqual(backend.best_score, 0)
+                    self.assertEqual(len(backend.history), 0)
+                    self.assertEqual(sum(backend.decision_stats["deaths"]["all"].values()), 0)
+                    self.assertEqual(sum(backend.decision_stats["steps"]["all"].values()), 0)
+                    snap_ppo = backend.last_death_snapshot
+                    self.assertIsNotNone(snap_ppo)
+                    self.assertEqual(snap_ppo["source"], "ai")
+                    self.assertEqual(snap_ppo["agent_kind"], "ppo")
+                    self.assertGreater(snap_ppo["fill_ratio"], 0.0)
+                    last_step = snap_ppo["recent_steps"][-1]
+                    self.assertEqual(len(last_step["action_scores"]), 3)
+                    self.assertIn("area_ratio", last_step["move_risks"]["forward"])
+
+                    # 2. DQN in AI mode (training_mode=False): isolated from training stats too
+                    backend.handle_command({"type": "set_agent_kind", "value": "dqn"})
+                    with backend.lock:
+                        backend.game.score = 7
+                        backend.game.snake = [(9, 0), (8, 0), (8, 1), (9, 1), (9, 2)]
+                        backend.game.direction = 1
+                        backend.game.food = (0, 9)
+                        backend.game._clear_observation_cache()
+                        backend._perform_step(training_mode=False)
+
+                    self.assertEqual(backend.episode_counter, 0)
+                    self.assertEqual(backend.best_score, 0)
+                    self.assertEqual(len(backend.history), 0)
+                    self.assertIsNotNone(backend.last_death_snapshot)
+                    self.assertEqual(backend.last_death_snapshot["source"], "ai")
+                    self.assertEqual(backend.last_death_snapshot["agent_kind"], "dqn")
+
+                    # 3. DQN in Training mode (training_mode=True): DOES record stats
+                    with backend.lock:
+                        backend.game.score = 9
+                        backend.game.snake = [(9, 0), (8, 0), (8, 1), (9, 1), (9, 2)]
+                        backend.game.direction = 1
+                        backend.game.food = (0, 9)
+                        backend.game._clear_observation_cache()
+                        backend._perform_step(training_mode=True)
+
+                    self.assertEqual(backend.episode_counter, 1)
+                    self.assertEqual(backend.best_score, 9)
+                    self.assertEqual(len(backend.history), 1)
+                    self.assertEqual(backend.last_death_snapshot["source"], "training")
+
+                    # 4. Mode/agent switching ppo -> smart -> dqn -> ppo updates mode and network_source cleanly
+                    res_ppo = backend.handle_command({"type": "set_agent_kind", "value": "ppo"})
+                    self.assertTrue(res_ppo["ok"])
+                    self.assertEqual(res_ppo["state"]["mode"], "ai")
+                    self.assertEqual(res_ppo["state"]["agent_kind"], "ppo")
+                    self.assertIn("PPO", res_ppo["state"]["network_source"])
+
+                    res_smart = backend.handle_command({"type": "set_mode", "value": "smart"})
+                    self.assertTrue(res_smart["ok"])
+                    self.assertEqual(res_smart["state"]["mode"], "smart")
+                    self.assertFalse(res_smart["state"]["training"])
+                    self.assertIn("Zmey-smart", res_smart["state"]["network_source"])
+
+                    res_dqn = backend.handle_command({"type": "set_agent_kind", "value": "dqn"})
+                    self.assertTrue(res_dqn["ok"])
+                    self.assertEqual(res_dqn["state"]["mode"], "ai")
+                    self.assertEqual(res_dqn["state"]["agent_kind"], "dqn")
+                    self.assertIn("DQN", res_dqn["state"]["network_source"])
+
+                    res_back_ppo = backend.handle_command({"type": "set_agent_kind", "value": "ppo"})
+                    self.assertTrue(res_back_ppo["ok"])
+                    self.assertEqual(res_back_ppo["state"]["mode"], "ai")
+                    self.assertEqual(res_back_ppo["state"]["agent_kind"], "ppo")
+                    self.assertIn("PPO", res_back_ppo["state"]["network_source"])
+                finally:
+                    backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_restart_server_boot_id_and_single_shutdown_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    frame_snap = backend.frame_snapshot()
+                    full_snap = backend.state_snapshot(include_network=False, include_details=False)
+                    self.assertTrue(bool(frame_snap.get("boot_id")))
+                    self.assertEqual(frame_snap["boot_id"], full_snap.get("boot_id"))
+                    self.assertFalse(frame_snap["restart_pending"])
+
+                    write_calls = 0
+                    orig_write = backend._write_save_payloads
+
+                    def _counted_write(*args, **kwargs):
+                        nonlocal write_calls
+                        write_calls += 1
+                        return orig_write(*args, **kwargs)
+
+                    backend._write_save_payloads = _counted_write  # type: ignore[method-assign]
+                    res = backend.handle_command({"type": "restart_server"})
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["state"]["restart_pending"])
+                    self.assertTrue(backend._saved_for_shutdown)
+                    self.assertEqual(write_calls, 1)
+
+                    backend.shutdown(fast=True)
+                    self.assertEqual(write_calls, 1)
+                finally:
+                    if not backend.stop_event.is_set():
+                        backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_per_board_history_switching_and_legacy_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    with backend.lock:
+                        backend._record_training_completion(
+                            {"score": 90, "step_count": 300, "reason": "wall_collision", "board_size": 10},
+                            update_death_snapshot=False,
+                        )
+                        backend._record_training_completion(
+                            {"score": 97, "step_count": 340, "reason": "victory", "board_size": 10},
+                            update_death_snapshot=False,
+                        )
+                        backend._record_training_completion(
+                            {"score": 350, "step_count": 1200, "reason": "wall_collision", "board_size": 20},
+                            update_death_snapshot=False,
+                        )
+                        backend._record_training_completion(
+                            {"score": 210, "step_count": 700, "reason": "body_collision", "board_size": 15},
+                            update_death_snapshot=False,
+                        )
+                        snap10 = backend.state_snapshot(include_network=False, include_details=True)
+                        self.assertEqual(snap10["stats"]["best_score"], 97)
+                        self.assertEqual([h["score"] for h in snap10["history"]], [90, 97])
+                        self.assertAlmostEqual(snap10["stats"]["average_score_100"], 97.0, places=3)
+
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 20})["ok"])
+                    snap20 = backend.state_snapshot(include_network=False, include_details=True)
+                    self.assertEqual(snap20["stats"]["best_score"], 350)
+                    self.assertEqual([h["score"] for h in snap20["history"]], [350])
+                    self.assertAlmostEqual(snap20["stats"]["average_score_100"], 350.0, places=3)
+
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 15})["ok"])
+                    snap15 = backend.state_snapshot(include_network=False, include_details=True)
+                    self.assertEqual(snap15["stats"]["best_score"], 210)
+                    self.assertEqual([h["score"] for h in snap15["history"]], [210])
+                    self.assertAlmostEqual(snap15["stats"]["average_score_100"], 210.0, places=3)
+
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 25})["ok"])
+                    snap25 = backend.state_snapshot(include_network=False, include_details=True)
+                    self.assertEqual(snap25["stats"]["best_score"], 0)
+                    self.assertEqual(snap25["history"], [])
+                    self.assertAlmostEqual(snap25["stats"]["average_score_100"], 0.0, places=3)
+
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 10})["ok"])
+                    snap10_back = backend.state_snapshot(include_network=False, include_details=True)
+                    self.assertEqual(snap10_back["stats"]["best_score"], 97)
+                    self.assertEqual([h["score"] for h in snap10_back["history"]], [90, 97])
+
+                    packed = backend._pack_aux_stats()
+                    self.assertIn("bhist", packed)
+                    self.assertIn("10", packed["bhist"])
+                    self.assertIn("15", packed["bhist"])
+                    self.assertIn("20", packed["bhist"])
+
+                    backend._reset_aux_stats()
+                    backend._unpack_aux_stats(packed)
+                    self.assertEqual([h.score for h in backend.board_histories[10]], [90, 97])
+                    self.assertEqual([h.score for h in backend.board_histories[15]], [210])
+                    self.assertEqual([h.score for h in backend.board_histories[20]], [350])
+
+                    # Legacy stats without "bhist" should migrate 10x10 victory history to board 10, not current board 20
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 20})["ok"])
+                    legacy_payload = dict(packed)
+                    legacy_payload.pop("bhist", None)
+                    legacy_payload["hist"] = list(packed["bhist"]["10"])
+                    backend._unpack_aux_stats(legacy_payload)
+                    self.assertEqual([h.score for h in backend.board_histories.get(10, [])], [90, 97])
+                    self.assertEqual(backend.board_histories.get(20, []), [])
+                    self.assertEqual(backend.history, [])
+                finally:
+                    backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_eval_greedy_progress_callbacks_and_batched_ppo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "ppo"})["ok"])
+                    ppo_events: list[dict[str, object]] = []
+                    ppo_res = backend._run_greedy_eval_sync(episodes=4, progress_callback=ppo_events.append)
+                    self.assertIsNotNone(ppo_res)
+                    assert ppo_res is not None
+                    self.assertEqual(ppo_res["agent_kind"], "ppo")
+                    self.assertEqual(ppo_res["episodes"], 4)
+                    self.assertGreaterEqual(len(ppo_events), 2)
+                    self.assertTrue(all(bool(ev.get("batched")) for ev in ppo_events))
+                    self.assertEqual(ppo_events[-1]["completed_episodes"], 4)
+                    self.assertEqual(ppo_events[-1]["total_episodes"], 4)
+                    self.assertAlmostEqual(float(ppo_events[-1]["progress_pct"]), 100.0, places=1)
+                    pcts = [float(ev["progress_pct"]) for ev in ppo_events]
+                    self.assertEqual(pcts, sorted(pcts))
+
+                    self.assertTrue(backend.handle_command({"type": "eval_greedy", "value": {"episodes": 3, "sync": True}})["ok"])
+                    snap_after = backend.frame_snapshot()
+                    self.assertFalse(snap_after["stats"]["eval_running"])
+                    self.assertIsNone(snap_after["stats"]["eval_progress"])
+                    self.assertIsNotNone(snap_after["stats"]["last_eval_result"])
+                    self.assertEqual(snap_after["stats"]["last_eval_result"]["episodes"], 3)
+
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "dqn"})["ok"])
+                    dqn_events: list[dict[str, object]] = []
+                    dqn_res = backend._run_greedy_eval_sync(episodes=3, progress_callback=dqn_events.append)
+                    self.assertIsNotNone(dqn_res)
+                    assert dqn_res is not None
+                    self.assertEqual(dqn_res["agent_kind"], "dqn")
+                    self.assertEqual(dqn_res["episodes"], 3)
+                    self.assertGreaterEqual(len(dqn_events), 2)
+                    self.assertTrue(all(not bool(ev.get("batched")) for ev in dqn_events))
+                    self.assertEqual(dqn_events[-1]["completed_episodes"], 3)
+                    self.assertAlmostEqual(float(dqn_events[-1]["progress_pct"]), 100.0, places=1)
+                finally:
+                    backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_weight_files_create_copy_switch_delete_and_multiboard_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "ppo"})["ok"])
+                    snap_def = backend.frame_snapshot()
+                    self.assertEqual(snap_def["weights"]["active"], "snake_ppo.pt")
+                    self.assertTrue(snap_def["weights"]["is_default"])
+                    state_def = backend.state_snapshot(include_network=False, include_details=True)
+                    self.assertEqual(state_def["weights"]["active"], "snake_ppo.pt")
+                    self.assertTrue(state_def["weights"]["files"])
+                    self.assertFalse(backend.handle_command({"type": "delete_weight_file", "value": "snake_ppo.pt"})["ok"])
+
+                    with backend.lock:
+                        backend._record_training_completion(
+                            {"score": 88, "step_count": 310, "reason": "wall_collision", "board_size": 10},
+                            update_death_snapshot=False,
+                        )
+                        self.assertEqual(backend.best_score, 88)
+                        self.assertTrue(backend.ppo_multiboard)
+
+                    res_new = backend.handle_command({"type": "create_weight_file", "value": {"name": "no_multi", "copy": False}})
+                    self.assertTrue(res_new["ok"])
+                    self.assertTrue((tmp / "snake_ppo_no_multi.pt").exists())
+                    self.assertEqual(res_new["state"]["weights"]["active"], "snake_ppo_no_multi.pt")
+                    self.assertFalse(res_new["state"]["weights"]["is_default"])
+                    self.assertEqual(backend.best_score, 0)
+                    self.assertEqual(len(backend.history), 0)
+
+                    self.assertTrue(backend.handle_command({"type": "set_ppo_multiboard", "value": False})["ok"])
+                    with backend.lock:
+                        backend._record_training_completion(
+                            {"score": 19, "step_count": 70, "reason": "body_collision", "board_size": 10},
+                            update_death_snapshot=False,
+                        )
+
+                    # Switching back to default restores default weights stats AND ppo_multiboard=True
+                    res_back_def = backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})
+                    self.assertTrue(res_back_def["ok"])
+                    self.assertTrue(backend.ppo_multiboard)
+                    self.assertTrue(backend.training_runner.is_multiboard)
+                    self.assertEqual(backend.best_score, 88)
+                    self.assertEqual([h.score for h in backend.history], [88])
+
+                    # Switching back to no_multi restores ppo_multiboard=False AND no_multi's stats
+                    res_to_nm = backend.handle_command({"type": "set_weight_file", "value": "snake_ppo_no_multi.pt"})
+                    self.assertTrue(res_to_nm["ok"])
+                    self.assertFalse(backend.ppo_multiboard)
+                    self.assertFalse(backend.training_runner.is_multiboard)
+                    self.assertEqual(backend.best_score, 19)
+                    self.assertEqual([h.score for h in backend.history], [19])
+
+                    # Check per-file multiboard and episodes metadata in weights.files
+                    files_by_name = {item["name"]: item for item in res_to_nm["state"]["weights"]["files"]}
+                    self.assertTrue(files_by_name["snake_ppo.pt"]["multiboard"])
+                    self.assertEqual(files_by_name["snake_ppo.pt"]["episodes"], 1)
+                    self.assertFalse(files_by_name["snake_ppo_no_multi.pt"]["multiboard"])
+                    self.assertEqual(files_by_name["snake_ppo_no_multi.pt"]["episodes"], 1)
+
+                    # Clone an INACTIVE file explicitly via source while snake_ppo.pt is active
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    res_clone_src = backend.handle_command({
+                        "type": "create_weight_file",
+                        "value": {"name": "nm_clone", "copy": True, "source": "snake_ppo_no_multi.pt"},
+                    })
+                    self.assertTrue(res_clone_src["ok"])
+                    self.assertTrue((tmp / "snake_ppo_nm_clone.pt").exists())
+                    self.assertFalse(backend.ppo_multiboard)
+                    self.assertEqual(backend.best_score, 19)
+
+                    # Rename active clone -> nm_renamed, and reject renaming default weights
+                    self.assertFalse(
+                        backend.handle_command({
+                            "type": "rename_weight_file",
+                            "value": {"old_name": "snake_ppo.pt", "new_name": "bad"},
+                        })["ok"]
+                    )
+                    res_ren_active = backend.handle_command({
+                        "type": "rename_weight_file",
+                        "value": {"old_name": "snake_ppo_nm_clone.pt", "new_name": "nm_renamed"},
+                    })
+                    self.assertTrue(res_ren_active["ok"])
+                    self.assertFalse((tmp / "snake_ppo_nm_clone.pt").exists())
+                    self.assertTrue((tmp / "snake_ppo_nm_renamed.pt").exists())
+                    self.assertEqual(res_ren_active["state"]["weights"]["active"], "snake_ppo_nm_renamed.pt")
+
+                    # Copy default into 20x20_ft, then rename inactive nm_renamed -> nm_final
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    res_copy = backend.handle_command({"type": "create_weight_file", "value": {"name": "20x20_ft", "copy": True}})
+                    self.assertTrue(res_copy["ok"])
+                    self.assertTrue((tmp / "snake_ppo_20x20_ft.pt").exists())
+                    self.assertEqual(backend.best_score, 88)
+                    self.assertTrue(backend.ppo_multiboard)
+                    self.assertFalse(backend.handle_command({"type": "create_weight_file", "value": {"name": "20x20_ft", "copy": True}})["ok"])
+                    res_ren_inactive = backend.handle_command({
+                        "type": "rename_weight_file",
+                        "value": {"old_name": "snake_ppo_nm_renamed.pt", "new_name": "nm_final"},
+                    })
+                    self.assertTrue(res_ren_inactive["ok"])
+                    self.assertFalse((tmp / "snake_ppo_nm_renamed.pt").exists())
+                    self.assertTrue((tmp / "snake_ppo_nm_final.pt").exists())
+                    self.assertEqual(res_ren_inactive["state"]["weights"]["active"], "snake_ppo_20x20_ft.pt")
+                    stats_after_rename = json.loads((tmp / "snake_model_stats.json").read_text(encoding="utf-8"))
+                    self.assertIn("snake_ppo_nm_final", stats_after_rename.get("models", {}))
+                    self.assertNotIn("snake_ppo_nm_renamed", stats_after_rename.get("models", {}))
+
+                    # Switch across DQN without losing PPO weight stats in snake_model_stats.json
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "dqn"})["ok"])
+                    res_dqn_new = backend.handle_command({"type": "create_weight_file", "value": {"name": "exp1", "copy": False}})
+                    self.assertTrue(res_dqn_new["ok"])
+                    self.assertTrue((tmp / "snake_dqn_exp1.pt").exists())
+                    self.assertTrue(backend.handle_command({"type": "delete_weight_file", "value": "snake_dqn_exp1.pt"})["ok"])
+                    self.assertFalse((tmp / "snake_dqn_exp1.pt").exists())
+                    self.assertEqual(backend._checkpoint_path().name, "snake_dqn.pt")
+
+                    # Create file with explicit multiboard=False while active default stays multiboard=True
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "ppo"})["ok"])
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    self.assertTrue(backend.ppo_multiboard)
+                    res_explicit = backend.handle_command({
+                        "type": "create_weight_file",
+                        "value": {"name": "nm_explicit", "copy": False, "multiboard": False},
+                    })
+                    self.assertTrue(res_explicit["ok"])
+                    self.assertFalse(backend.ppo_multiboard)
+                    exp_files = {item["name"]: item for item in res_explicit["state"]["weights"]["files"]}
+                    self.assertTrue(exp_files["snake_ppo.pt"]["multiboard"])
+                    self.assertFalse(exp_files["snake_ppo_nm_explicit.pt"]["multiboard"])
+
+                    # Switch back to default, then toggle inactive nm_explicit multiboard=True without altering default
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    res_toggle_inactive = backend.handle_command({
+                        "type": "set_ppo_multiboard",
+                        "value": {"value": True, "file": "snake_ppo_nm_explicit.pt"},
+                    })
+                    self.assertTrue(res_toggle_inactive["ok"])
+                    self.assertTrue(backend.ppo_multiboard)
+                    toggled_files = {item["name"]: item for item in res_toggle_inactive["state"]["weights"]["files"]}
+                    self.assertTrue(toggled_files["snake_ppo_nm_explicit.pt"]["multiboard"])
+                    self.assertTrue(backend.handle_command({"type": "delete_weight_file", "value": "snake_ppo_nm_explicit.pt"})["ok"])
+
+                    # Delete snake_ppo_no_multi.pt while active -> deletes file & stats key and falls back to snake_ppo.pt
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "ppo"})["ok"])
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo_no_multi.pt"})["ok"])
+                    res_del = backend.handle_command({"type": "delete_weight_file", "value": "snake_ppo_no_multi.pt"})
+                    self.assertTrue(res_del["ok"])
+                    self.assertFalse((tmp / "snake_ppo_no_multi.pt").exists())
+                    self.assertEqual(backend._checkpoint_path().name, "snake_ppo.pt")
+
+                    # Greedy eval result persists per weight file across switches and backend restarts
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo_20x20_ft.pt"})["ok"])
+                    res_eval = backend.handle_command({"type": "eval_greedy", "value": {"episodes": 2, "sync": True}})
+                    self.assertTrue(res_eval["ok"])
+                    saved_eval = res_eval["state"]["stats"]["last_eval_result"]
+                    self.assertIsNotNone(saved_eval)
+                    self.assertEqual(saved_eval["episodes"], 2)
+
+                    # Switching to snake_ppo.pt clears view (no eval saved there); switching back restores 20x20_ft's eval
+                    self.assertTrue(backend.handle_command({"type": "set_weight_file", "value": "snake_ppo.pt"})["ok"])
+                    self.assertIsNone(backend.last_eval_result)
+                    res_back_ft = backend.handle_command({"type": "set_weight_file", "value": "snake_ppo_20x20_ft.pt"})
+                    self.assertTrue(res_back_ft["ok"])
+                    self.assertIsNotNone(backend.last_eval_result)
+                    self.assertEqual(backend.last_eval_result["episodes"], 2)
+
+                    stats_store = json.loads((tmp / "snake_model_stats.json").read_text(encoding="utf-8"))
+                    models = stats_store.get("models", {})
+                    self.assertNotIn("snake_ppo_no_multi", models)
+                    self.assertIn("snake_ppo_20x20_ft", models)
+                    self.assertIn("snake_ppo", models)
+                    self.assertIn("ev", models["snake_ppo_20x20_ft"])
+                finally:
+                    backend.shutdown(fast=False)
+
+                # Restarting backend restores last_eval_result from snake_model_stats.json
+                backend_restarted = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertEqual(backend_restarted._checkpoint_path().name, "snake_ppo_20x20_ft.pt")
+                    self.assertIsNotNone(backend_restarted.last_eval_result)
+                    self.assertEqual(backend_restarted.last_eval_result["episodes"], 2)
+                finally:
+                    backend_restarted.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
+    def test_polish_mining_aborts_immediately_and_switches_cancel_eval(self) -> None:
+        import time
+        from ppo_agent import ParallelPPORunner, mine_greedy_failures_ponr
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    self.assertTrue(backend.handle_command({"type": "set_agent_kind", "value": "ppo"})["ok"])
+                    assert isinstance(backend.agent, PPOAgent)
+                    assert isinstance(backend.training_runner, ParallelPPORunner)
+
+                    # 1. Polish mining must abort immediately when should_abort() turns True
+                    t0 = time.perf_counter()
+                    abort_res = mine_greedy_failures_ponr(
+                        backend.agent,
+                        backend.training_runner,
+                        board_size=10,
+                        episodes=192,
+                        batch_envs=64,
+                        mine_seed=12345,
+                        should_abort=lambda: True,
+                    )
+                    self.assertTrue(abort_res["aborted"])
+                    self.assertLess(time.perf_counter() - t0, 0.5)
+
+                    # 2. Switching board size or agent cancels a running async greedy eval immediately
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 30})["ok"])
+                    started_eval = backend._start_greedy_eval(episodes=20, sync=False)
+                    self.assertTrue(started_eval)
+                    self.assertTrue(backend._eval_running)
+                    cancel_evt = backend._eval_cancel_event
+
+                    res_board = backend.handle_command({"type": "set_board_size", "value": 10})
+                    self.assertTrue(res_board["ok"])
+                    self.assertTrue(cancel_evt.is_set())
+                    self.assertFalse(backend._eval_running)
+                    self.assertIsNone(backend._eval_progress)
+                    self.assertIsNone(backend.last_eval_result)
+
+                    self.assertTrue(backend.handle_command({"type": "set_board_size", "value": 30})["ok"])
+                    started_eval2 = backend._start_greedy_eval(episodes=20, sync=False)
+                    self.assertTrue(started_eval2)
+                    cancel_evt2 = backend._eval_cancel_event
+                    res_agent = backend.handle_command({"type": "set_agent_kind", "value": "dqn"})
+                    self.assertTrue(res_agent["ok"])
+                    self.assertTrue(cancel_evt2.is_set())
+                    self.assertFalse(backend._eval_running)
+                    self.assertIsNone(backend._eval_progress)
+                    self.assertIsNone(backend.last_eval_result)
+                finally:
+                    backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
                 ) = orig_paths
 
 
