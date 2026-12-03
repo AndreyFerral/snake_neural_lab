@@ -31,7 +31,9 @@ from dqn_agent import (
 )
 from ppo_agent import (
     PPOAgent,
+    PPO_POLISH_ENT_START,
     PPO_POLISH_LR_START,
+    PPO_POLISH_MIN_FILL,
     ParallelPPORunner,
     build_multiboard_layout,
     compute_ppo_v2_shaped_reward,
@@ -676,6 +678,63 @@ class TestAgents(unittest.TestCase):
             agent.record_secondary_episode(200, board_size=15)
         self.assertGreater(agent.best_fill_by_board.get(15, 0.0), 0.90)
         self.assertLess(agent.best_fill_by_board.get(15, 0.0), 0.95)
+
+    def test_ppo_polish_mode_gated_on_fill_readiness_with_pre_polish_floor(self) -> None:
+        agent = PPOAgent(
+            device=torch.device("cpu"),
+            num_envs=2,
+            rollout_steps=8,
+            chunk_len=4,
+            minibatch_chunks=1,
+            epochs=1,
+            schedule_updates=20.0,
+            polish_start_updates=10,
+            polish_min_fill=PPO_POLISH_MIN_FILL,
+        )
+        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, gru_dim=agent.gru_dim)
+
+        # Past polish_start_updates & schedule_updates, but fill < 85%: stay out of polish with LR/ent floor
+        agent.total_updates = 25
+        agent.best_fill_ratio = 0.50
+        self.assertFalse(agent.polish_mode)
+        self.assertGreaterEqual(agent._current_lr(), PPO_POLISH_LR_START - 1e-9)
+        self.assertGreaterEqual(agent._current_ent_coef(), PPO_POLISH_ENT_START - 1e-9)
+
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertGreaterEqual(agent.total_updates, 26)
+        self.assertFalse(agent.polish_mode)
+
+        # Once global fill reaches >= 85%, next optimize() activates polish_mode cleanly
+        agent.best_fill_ratio = 0.86
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertTrue(agent.polish_mode)
+        self.assertEqual(agent.polish_updates, 0)
+
+        # Legacy checkpoints without explicit "polish_mode" key obey the readiness gate too
+        legacy_low = agent.export_checkpoint()
+        legacy_low.pop("polish_mode", None)
+        legacy_low["best_fill_ratio"] = 0.60
+        legacy_low["best_fill_by_board"] = {"15": 0.60}
+        legacy_low["best_avg_score"] = 0.0
+        restored_low = PPOAgent(device=torch.device("cpu"), polish_start_updates=10)
+        restored_low.import_checkpoint(legacy_low)
+        self.assertFalse(restored_low.polish_mode)
+
+        legacy_ready = dict(legacy_low)
+        legacy_ready["best_fill_ratio"] = 0.90
+        legacy_ready["best_fill_by_board"] = {"15": 0.90}
+        restored_ready = PPOAgent(device=torch.device("cpu"), polish_start_updates=10)
+        restored_ready.import_checkpoint(legacy_ready)
+        self.assertTrue(restored_ready.polish_mode)
+
+        # Explicit polish_mode=True in checkpoint is always honored
+        explicit_ckpt = dict(legacy_low)
+        explicit_ckpt["polish_mode"] = True
+        restored_explicit = PPOAgent(device=torch.device("cpu"), polish_start_updates=10)
+        restored_explicit.import_checkpoint(explicit_ckpt)
+        self.assertTrue(restored_explicit.polish_mode)
 
 
 if __name__ == "__main__":

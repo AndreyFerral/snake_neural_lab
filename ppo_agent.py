@@ -74,8 +74,9 @@ PPO_MINIBATCH_SIZE = 512
 PPO_MAX_GRAD_NORM = 0.5
 PPO_REWARD_SCALE = 0.1
 
-# Вторая фаза (автополировка 2A-v1): активируется после ~15M базовых шагов (7324 обновлений)
+# Вторая фаза (автополировка 2A-v1): активируется после ~15M базовых шагов (7324 обновлений) и выхода в эндшпиль (>= 85% fill)
 PPO_POLISH_START_UPDATES = 7324
+PPO_POLISH_MIN_FILL = 0.85
 PPO_POLISH_DURATION_UPDATES = 1200
 PPO_POLISH_LR_START = 3e-5
 PPO_POLISH_LR_MIN = 3e-6
@@ -217,6 +218,7 @@ class PPOAgent:
         tail_blocked_logit_bias: float = PPO_TAIL_BLOCKED_LOGIT_BIAS,
         schedule_updates: float = PPO_SCHEDULE_UPDATES,
         polish_start_updates: int = PPO_POLISH_START_UPDATES,
+        polish_min_fill: float = PPO_POLISH_MIN_FILL,
     ) -> None:
         self.device = device or torch.device("cpu")
         self.global_signal_count = int(global_signal_count)
@@ -249,6 +251,7 @@ class PPOAgent:
         self.tail_blocked_logit_bias = float(tail_blocked_logit_bias)
         self.schedule_updates = float(schedule_updates)
         self.polish_start_updates = int(polish_start_updates)
+        self.polish_min_fill = float(polish_min_fill)
 
         net_kwargs = {
             "sig_dim": self.global_signal_count,
@@ -421,6 +424,8 @@ class PPOAgent:
         prog = min(1.0, max(0.0, float(self.total_updates) / max(1.0, self.schedule_updates)))
         cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
         lr = self.lr_min + (self.base_lr - self.lr_min) * cosine
+        if self.polish_start_updates > 0 and self._global_best_fill() < self.polish_min_fill:
+            lr = max(lr, PPO_POLISH_LR_START)
         if self._post_restore_cooldown > 0:
             lr *= 0.6
         if self._board_adapt_boost > 0.0:
@@ -437,6 +442,8 @@ class PPOAgent:
         prog = min(1.0, max(0.0, float(self.total_updates) / max(1.0, self.schedule_updates)))
         cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
         ent = self.ent_min + (self.ent_coef - self.ent_min) * cosine
+        if self.polish_start_updates > 0 and self._global_best_fill() < self.polish_min_fill:
+            ent = max(ent, PPO_POLISH_ENT_START)
         if self._board_adapt_boost > 0.0:
             g_fill = self._global_best_fill()
             ent = (
@@ -1118,8 +1125,12 @@ class PPOAgent:
         self.total_updates += 1
         if self.polish_mode:
             self.polish_updates += 1
-        elif self.polish_start_updates > 0 and self.total_updates >= self.polish_start_updates:
-            # Автоматический переход к фазе полировки 2A-v1 после базового обучения с нуля
+        elif (
+            self.polish_start_updates > 0
+            and self.total_updates >= self.polish_start_updates
+            and self._global_best_fill() >= self.polish_min_fill
+        ):
+            # Автоматический переход к фазе полировки 2A-v1 после базового обучения и выхода в эндшпиль
             self.polish_mode = True
             self.polish_updates = 0
 
@@ -1283,7 +1294,6 @@ class PPOAgent:
             self._optimizer = None
             self._pending_optimizer_state = None
         self.total_updates = int(payload.get("total_updates", 0) or 0)
-        self.polish_mode = bool(payload.get("polish_mode", self.total_updates >= self.polish_start_updates))
         self.polish_updates = int(payload.get("polish_updates", 0) or 0)
         self.last_loss = float(payload.get("last_loss", 0.0) or 0.0)
         self.last_policy_loss = float(payload.get("last_policy_loss", 0.0) or 0.0)
@@ -1304,6 +1314,14 @@ class PPOAgent:
         if self.best_fill_ratio <= 0.0 and self.best_avg_score > 0.0:
             self.best_fill_ratio = min(1.0, (self.best_avg_score + 3.0) / 100.0)
             self.best_fill_by_board.setdefault(10, self.best_fill_ratio)
+        if "polish_mode" in payload:
+            self.polish_mode = bool(payload.get("polish_mode", False))
+        else:
+            self.polish_mode = bool(
+                self.polish_start_updates > 0
+                and self.total_updates >= self.polish_start_updates
+                and self._global_best_fill() >= self.polish_min_fill
+            )
         self.best_policy_updates = int(payload.get("best_policy_updates", 0) or 0)
         self.restores_from_best = int(payload.get("restores_from_best", 0) or 0)
         best_state = payload.get("best_policy_net")
