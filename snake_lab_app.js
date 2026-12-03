@@ -43,7 +43,6 @@ class SnakeLabApp {
     this.weightCreateMbBtn = document.getElementById("weightCreateMbBtn");
     this.weightCreateMbText = document.getElementById("weightCreateMbText");
     this.weightCreateNewBtn = document.getElementById("weightCreateNewBtn");
-    this.weightCreateCopyBtn = document.getElementById("weightCreateCopyBtn");
 
     this.networkPanel = document.getElementById("networkPanel");
     this.networkGraphCard = document.getElementById("networkGraphCard");
@@ -140,9 +139,10 @@ class SnakeLabApp {
     this.weightPopoverOpen = false;
     this.weightRenamingFile = null;
     this.weightRenderedRenameFile = null;
+    this.weightCloningDraft = null;
+    this.weightRenderedCloneSource = null;
     this.weightDeleteConfirmFile = null;
     this.weightDeleteConfirmTimer = null;
-    this.weightCreateSubmitMode = "new";
     this.weightCreateMultiboard = true;
     this.lastWeightListSignature = "";
     this.renderFrameHandle = null;
@@ -638,6 +638,10 @@ class SnakeLabApp {
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       if (this.weightPopoverOpen) {
+        if (this.weightCloningDraft) {
+          this.cancelWeightClone();
+          return;
+        }
         if (this.weightRenamingFile) {
           this.cancelWeightRename();
           return;
@@ -652,8 +656,6 @@ class SnakeLabApp {
       this.weightCreateMultiboard = !this.weightCreateMultiboard;
       this.syncWeightFileControl();
     });
-    this.weightCreateNewBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "new"; });
-    this.weightCreateCopyBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "copy"; });
     this.weightNameInput?.addEventListener("input", () => {
       this.weightNameInput.classList.remove("is-invalid");
       this.weightNameInput.title = "";
@@ -672,10 +674,9 @@ class SnakeLabApp {
         if (this.weightNameInput) { this.weightNameInput.classList.add("is-invalid"); this.weightNameInput.focus(); }
         return;
       }
-      const triggerBtn = this.weightCreateSubmitMode === "copy" ? this.weightCreateCopyBtn : this.weightCreateNewBtn;
-      const createPayload = { name: rawName, copy: this.weightCreateSubmitMode === "copy" };
+      const createPayload = { name: rawName, copy: false };
       if (this.state?.agent_kind === "ppo") createPayload.multiboard = this.weightCreateMultiboard;
-      const res = await this.sendCommand("create_weight_file", createPayload, triggerBtn);
+      const res = await this.sendCommand("create_weight_file", createPayload, this.weightCreateNewBtn);
       if (res?.ok) {
         if (this.weightNameInput) {
           this.weightNameInput.value = "";
@@ -700,6 +701,10 @@ class SnakeLabApp {
           this.cancelWeightRename();
           return;
         }
+        if (action === "cancel-clone") {
+          this.cancelWeightClone();
+          return;
+        }
         const row = actionBtn.closest("[data-weight-file]");
         const filename = row?.getAttribute("data-weight-file") || "";
         if (!filename) return;
@@ -711,7 +716,7 @@ class SnakeLabApp {
         } else if (action === "rename") {
           this.startWeightRename(filename);
         } else if (action === "clone") {
-          this.cloneWeightRow(filename, actionBtn);
+          this.startWeightClone(filename);
         } else if (action === "delete") {
           if (this.weightDeleteConfirmFile !== filename) {
             this.armWeightDeleteConfirm(filename);
@@ -740,21 +745,50 @@ class SnakeLabApp {
       if (!form) return;
       event.preventDefault();
       event.stopPropagation();
-      const oldName = form.getAttribute("data-weight-file") || "";
+      const isCloneForm = form.classList.contains("weight-clone-form");
       const input = form.querySelector(".weight-rename-input");
-      const rawNew = String(input?.value ?? "").trim();
-      if (!oldName || !rawNew) {
+      const rawName = String(input?.value ?? "").trim();
+      const submitBtn = form.querySelector('button[type="submit"]');
+      const busyTarget = submitBtn instanceof HTMLElement ? submitBtn : this.weightMenuTrigger;
+
+      if (isCloneForm) {
+        const sourceFile = form.getAttribute("data-clone-source") || "";
+        if (!sourceFile || !rawName) {
+          if (input instanceof HTMLInputElement) {
+            input.classList.add("is-invalid");
+            input.focus();
+          }
+          return;
+        }
+        const res = await this.sendCommand(
+          "create_weight_file",
+          { name: rawName, copy: true, source: sourceFile },
+          busyTarget
+        );
+        if (res?.ok) {
+          this.weightCloningDraft = null;
+          this.weightRenderedCloneSource = null;
+          this.syncWeightFileControl();
+        } else if (input instanceof HTMLInputElement) {
+          input.classList.add("is-invalid");
+          input.title = String(res?.error || "Ошибка создания копии");
+          input.focus();
+        }
+        return;
+      }
+
+      const oldName = form.getAttribute("data-weight-file") || "";
+      if (!oldName || !rawName) {
         if (input instanceof HTMLInputElement) {
           input.classList.add("is-invalid");
           input.focus();
         }
         return;
       }
-      const submitBtn = form.querySelector('button[type="submit"]');
       const res = await this.sendCommand(
         "rename_weight_file",
-        { old_name: oldName, new_name: rawNew },
-        submitBtn instanceof HTMLElement ? submitBtn : this.weightMenuTrigger
+        { old_name: oldName, new_name: rawName },
+        busyTarget
       );
       if (res?.ok) {
         this.weightRenamingFile = null;
@@ -767,7 +801,12 @@ class SnakeLabApp {
       }
     });
     this.weightFileList?.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && this.weightRenamingFile) {
+      if (event.key !== "Escape") return;
+      if (this.weightCloningDraft) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelWeightClone();
+      } else if (this.weightRenamingFile) {
         event.preventDefault();
         event.stopPropagation();
         this.cancelWeightRename();
@@ -1390,6 +1429,8 @@ class SnakeLabApp {
     if (!nextOpen) {
       this.weightRenamingFile = null;
       this.weightRenderedRenameFile = null;
+      this.weightCloningDraft = null;
+      this.weightRenderedCloneSource = null;
       this.disarmWeightDeleteConfirm();
     }
     this.syncWeightFileControl();
@@ -1402,6 +1443,8 @@ class SnakeLabApp {
 
   startWeightRename(filename) {
     this.disarmWeightDeleteConfirm();
+    this.weightCloningDraft = null;
+    this.weightRenderedCloneSource = null;
     this.weightRenamingFile = filename;
     this.weightRenderedRenameFile = null;
     this.syncWeightFileControl();
@@ -1418,7 +1461,7 @@ class SnakeLabApp {
     this.syncWeightFileControl();
   }
 
-  async cloneWeightRow(filename, triggerControl) {
+  startWeightClone(filename) {
     this.disarmWeightDeleteConfirm();
     this.weightRenamingFile = null;
     this.weightRenderedRenameFile = null;
@@ -1432,17 +1475,20 @@ class SnakeLabApp {
     while (usedNames.has(`snake_${agentKind}_${slug}.pt`.toLowerCase())) {
       slug = `${baseLabel}_${index++}`;
     }
-    const res = await this.sendCommand(
-      "create_weight_file",
-      { name: slug, copy: true, source: filename },
-      triggerControl
-    );
-    if (res?.ok) {
-      const createdActive = String(this.state?.weights?.active ?? "");
-      if (createdActive && createdActive !== filename) {
-        this.startWeightRename(createdActive);
-      }
+    this.weightCloningDraft = { sourceFile: filename, defaultName: slug };
+    this.weightRenderedCloneSource = null;
+    this.syncWeightFileControl();
+    const input = this.weightFileList?.querySelector(".weight-clone-input");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
     }
+  }
+
+  cancelWeightClone() {
+    this.weightCloningDraft = null;
+    this.weightRenderedCloneSource = null;
+    this.syncWeightFileControl();
   }
 
   armWeightDeleteConfirm(filename) {
@@ -1475,6 +1521,8 @@ class SnakeLabApp {
         this.weightPopoverOpen = false;
         this.weightRenamingFile = null;
         this.weightRenderedRenameFile = null;
+        this.weightCloningDraft = null;
+        this.weightRenderedCloneSource = null;
       }
       this.disarmWeightDeleteConfirm();
       this.setHidden(this.weightPopover, true);
@@ -1519,10 +1567,18 @@ class SnakeLabApp {
         : "Режим создаваемого файла: 1 карта (нажмите, чтобы выбрать Мульти-поле)";
     }
 
+    const cloningSource = this.weightCloningDraft?.sourceFile || null;
     const editingActive = Boolean(
-      this.weightRenamingFile
-      && this.weightRenderedRenameFile === this.weightRenamingFile
-      && this.weightFileList?.contains(document.activeElement)
+      (
+        this.weightRenamingFile
+        && this.weightRenderedRenameFile === this.weightRenamingFile
+        && this.weightFileList?.contains(document.activeElement)
+      )
+      || (
+        cloningSource
+        && this.weightRenderedCloneSource === cloningSource
+        && this.weightFileList?.contains(document.activeElement)
+      )
     );
     if (editingActive || !this.weightFileList) return;
 
@@ -1530,6 +1586,7 @@ class SnakeLabApp {
       activeName,
       isPpoMode,
       renaming: this.weightRenamingFile,
+      cloning: this.weightCloningDraft ? [cloningSource, this.weightCloningDraft.defaultName] : null,
       confirmDelete: this.weightDeleteConfirmFile,
       files: files.map((file) => [
         file.name,
@@ -1542,6 +1599,7 @@ class SnakeLabApp {
     if (signature === this.lastWeightListSignature) return;
     this.lastWeightListSignature = signature;
     this.weightRenderedRenameFile = this.weightRenamingFile;
+    this.weightRenderedCloneSource = cloningSource;
 
     this.weightFileList.innerHTML = files.map((file) => {
       const name = String(file.name ?? "");
@@ -1549,6 +1607,7 @@ class SnakeLabApp {
       const isDefault = Boolean(file.is_default);
       const isActive = name === activeName;
       const isEditing = this.weightRenamingFile === name && !isDefault;
+      const isCloningHere = cloningSource === name;
       const isConfirmDel = this.weightDeleteConfirmFile === name && !isDefault;
       const episodes = Number(file.episodes || 0);
 
@@ -1579,7 +1638,7 @@ class SnakeLabApp {
         ? ""
         : `<button type="button" class="weight-icon-btn is-delete${isConfirmDel ? " is-confirm" : ""}" data-weight-action="delete" title="Удалить файл весов">${isConfirmDel ? "Удалить?" : "✕"}</button>`;
 
-      return `
+      const rowHtml = `
         <div class="weight-row${isActive ? " is-active" : ""}" data-weight-file="${escapeText(name)}">
           <div class="weight-row-main">
             <div class="weight-row-top">
@@ -1598,6 +1657,15 @@ class SnakeLabApp {
             ${deleteControl}
           </div>
         </div>
+      `;
+      if (!isCloningHere) return rowHtml;
+      return `${rowHtml}
+        <form class="weight-rename-form weight-clone-form" data-clone-source="${escapeText(name)}">
+          <span class="weight-clone-prefix" title="Копия ${escapeText(label)}">⧉</span>
+          <input class="weight-rename-input weight-clone-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(this.weightCloningDraft.defaultName)}" placeholder="Имя копии" />
+          <button type="submit" class="weight-btn-good" title="Создать копию">OK</button>
+          <button type="button" class="weight-icon-btn" data-weight-action="cancel-clone" title="Отмена">✕</button>
+        </form>
       `;
     }).join("");
   }
