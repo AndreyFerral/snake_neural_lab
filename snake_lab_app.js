@@ -40,7 +40,8 @@ class SnakeLabApp {
     this.weightFileList = document.getElementById("weightFileList");
     this.weightCreateForm = document.getElementById("weightCreateForm");
     this.weightNameInput = document.getElementById("weightNameInput");
-    this.weightCreateMbBtn = document.getElementById("weightCreateMbBtn");
+    this.weightCreateMbRow = document.getElementById("weightCreateMbRow");
+    this.weightCreateMbCheckbox = document.getElementById("weightCreateMbCheckbox");
     this.weightCreateNewBtn = document.getElementById("weightCreateNewBtn");
     this.weightCreateCopyBtn = document.getElementById("weightCreateCopyBtn");
 
@@ -647,9 +648,8 @@ class SnakeLabApp {
         this.closeSmartModelPopover();
       }
     });
-    this.weightCreateMbBtn?.addEventListener("click", () => {
-      this.weightCreateMultiboard = !this.weightCreateMultiboard;
-      this.syncWeightFileControl();
+    this.weightCreateMbCheckbox?.addEventListener("change", () => {
+      this.weightCreateMultiboard = Boolean(this.weightCreateMbCheckbox.checked);
     });
     this.weightCreateNewBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "new"; });
     this.weightCreateCopyBtn?.addEventListener("click", () => { this.weightCreateSubmitMode = "copy"; });
@@ -1503,13 +1503,9 @@ class SnakeLabApp {
 
     this.setText(this.weightPopoverTitle, `Файлы весов (${isPpoMode ? "PPO" : "DQN"})`);
     this.setText(this.weightFileCount, this.formatWeightFileCount(files.length));
-    if (this.weightCreateMbBtn) {
-      this.setHidden(this.weightCreateMbBtn, !isPpoMode);
-      this.setText(this.weightCreateMbBtn, this.weightCreateMultiboard ? "Мульти" : "1 карта");
-      this.toggleClass(this.weightCreateMbBtn, "is-mb", this.weightCreateMultiboard);
-      this.weightCreateMbBtn.title = this.weightCreateMultiboard
-        ? "Новый файл будет создан в режиме Мульти-поле (нажмите, чтобы выбрать 1 карту)"
-        : "Новый файл будет создан в режиме 1 карты (нажмите, чтобы выбрать Мульти-поле)";
+    this.setHidden(this.weightCreateMbRow, !isPpoMode);
+    if (this.weightCreateMbCheckbox && this.weightCreateMbCheckbox.checked !== this.weightCreateMultiboard) {
+      this.weightCreateMbCheckbox.checked = this.weightCreateMultiboard;
     }
 
     const editingActive = Boolean(
@@ -1560,7 +1556,9 @@ class SnakeLabApp {
         ? "Мульти-поле включено (нажмите, чтобы переключить на 1 карту)"
         : "Обучение на 1 карте (нажмите, чтобы включить Мульти-поле)";
       const mbBadge = isPpoMode
-        ? `<button type="button" class="weight-row-badge is-toggle${isMb ? " is-mb" : ""}" data-weight-action="toggle-mb" title="${mbTitle}">${isMb ? "Мульти" : "1 карта"}</button>`
+        ? (isActive
+          ? `<button type="button" class="weight-row-mb-switch${isMb ? " is-on" : ""}" data-weight-action="toggle-mb" role="switch" aria-checked="${isMb ? "true" : "false"}" title="${mbTitle}"><span class="weight-mini-slider" aria-hidden="true"></span><span>Мульти</span></button>`
+          : `<span class="weight-row-badge${isMb ? " is-mb" : ""}">${isMb ? "Мульти" : "1 карта"}</span>`)
         : "";
       const epMeta = episodes > 0 ? `<span class="weight-row-ep">${episodes} эп.</span>` : "";
       const renameControl = isDefault
