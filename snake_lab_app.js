@@ -2340,10 +2340,13 @@ class SnakeLabApp {
 
     const dim = this.canvasDimensions.get(this.networkCanvas) || { width: this.networkCanvas.width, height: this.networkCanvas.height };
     const frameId = this.state.frame_id ?? "";
+    const netSig = this.state.network
+      ? `${this.state.network.global_signals?.labels?.length ?? 0}:${this.state.network.hidden1?.length ?? 0}:${this.state.network.hidden2?.length ?? 0}:${this.state.network.ego_map ? 1 : 0}`
+      : "0";
     const hoverSig = this.networkHoverState
       ? `${this.networkHoverState.layer}:${this.networkHoverState.index}:${Math.round(this.networkHoverState.anchorX)},${Math.round(this.networkHoverState.anchorY)}`
       : "";
-    const renderSignature = [dim.width, dim.height, frameId, hoverSig].join("|");
+    const renderSignature = [dim.width, dim.height, frameId, netSig, hoverSig].join("|");
 
     if (!dim.dirty && renderSignature === this.lastNetworkRenderSignature) return;
     this.lastNetworkRenderSignature = renderSignature;
