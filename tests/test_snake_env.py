@@ -625,6 +625,105 @@ class TestSnakeEnv(unittest.TestCase):
             for key in ("victories", "win_rate_pct", "avg_score", "avg_steps", "reasons", "failure_classes", "failure_samples"):
                 self.assertEqual(res_seq[key], res_batched[key])
 
+    def test_normalize_torch_device_and_runner_h_states(self) -> None:
+        from unittest.mock import patch
+        import torch
+        from ppo_agent import PPOAgent, ParallelPPORunner, _normalize_torch_device
+
+        self.assertEqual(_normalize_torch_device(None), torch.device("cpu"))
+        self.assertEqual(_normalize_torch_device("cpu"), torch.device("cpu"))
+        with patch("torch.cuda.is_available", return_value=True), patch("torch.cuda.current_device", return_value=2):
+            self.assertEqual(_normalize_torch_device(torch.device("cuda")), torch.device("cuda", 2))
+            self.assertEqual(_normalize_torch_device("cuda"), torch.device("cuda", 2))
+            self.assertEqual(_normalize_torch_device(torch.device("cuda", 1)), torch.device("cuda", 1))
+
+        torch.manual_seed(77)
+        agent = PPOAgent(num_envs=2, gru_dim=32, device="cpu")
+        runner = ParallelPPORunner(num_envs=2, board_size=8, replay_env_count=0, gru_dim=32)
+
+        runner.step_alive(agent)
+        h_after_step1 = runner.h_states.detach().clone()
+        self.assertGreater(float(h_after_step1.abs().max().item()), 1e-5)
+
+        runner.step_alive(agent)
+        h_after_step2 = runner.h_states.detach().clone()
+        self.assertFalse(torch.allclose(h_after_step1, h_after_step2))
+
+        # Check prev_dones selectively zeroes slot 0 while preserving slot 1's recurrent h_in
+        runner.h_states.copy_(h_after_step1)
+        runner.prev_dones = [1.0, 0.0]
+        agent_ref = PPOAgent(num_envs=2, gru_dim=32, device="cpu")
+        agent_ref.online_net.load_state_dict(agent.online_net.state_dict())
+        runner_ref = ParallelPPORunner(num_envs=2, board_size=8, replay_env_count=0, gru_dim=32)
+        for i in range(2):
+            runner_ref.envs[i].load_state(runner.envs[i].export_fast_snapshot())
+            runner_ref.prev_actions[i] = runner.prev_actions[i]
+        runner_ref.prev_dones = [0.0, 0.0]
+        runner_ref.h_states[:, 0, :].zero_()
+        runner_ref.h_states[:, 1, :].copy_(h_after_step1[:, 1, :])
+
+        with torch.no_grad():
+            s_a, m_a = runner._fill_batch_obs_nhwc(agent)
+            s_b, m_b = runner_ref._fill_batch_obs_nhwc(agent_ref)
+            np.testing.assert_allclose(s_a, s_b, atol=1e-6)
+            h_in_a = runner.h_states.clone()
+            h_in_a[:, 0, :].zero_()
+            _, _, h_next_a = agent.online_net.forward_step(
+                torch.from_numpy(s_a),
+                torch.from_numpy(m_a).permute(0, 3, 1, 2),
+                h_in_a,
+            )
+            _, _, h_next_b = agent_ref.online_net.forward_step(
+                torch.from_numpy(s_b),
+                torch.from_numpy(m_b).permute(0, 3, 1, 2),
+                runner_ref.h_states,
+            )
+            self.assertTrue(torch.allclose(h_next_a, h_next_b, atol=1e-6))
+
+    def test_ppo_showcase_snapshot_and_failure_replay_prev_action(self) -> None:
+        import torch
+        from ppo_agent import PPOAgent, ParallelPPORunner, mine_greedy_failures_ponr
+
+        torch.manual_seed(99)
+        agent = PPOAgent(num_envs=4, gru_dim=32, device="cpu")
+        env = SnakeEnv(board_size=8)
+        env.reset()
+        sig = env.get_ppo_signals()
+        ego = env.get_egocentric_map()
+        act, _, _, _ = agent.select_showcase_action(sig, ego_map=ego)
+        self.assertGreater(float(agent._showcase_h.abs().max().item()), 1e-5)
+
+        h_before_snap = agent._showcase_h.detach().clone()
+        acts = agent.snapshot(sig, ego, use_inference_net=True)
+        self.assertIn("output", acts)
+        self.assertIn("value", acts)
+        self.assertTrue(torch.allclose(agent._showcase_h, h_before_snap))
+
+        agent.reset_showcase_state()
+        self.assertEqual(float(agent._showcase_h.abs().max().item()), 0.0)
+
+        # Verify Failure-Replay snapshot preserves last_relative_action -> runner.prev_actions
+        env.step(relative_to_absolute(env.direction, 1), return_obs=False)
+        self.assertEqual(env.last_relative_action, 1)
+        snap = env.export_fast_snapshot()
+
+        runner = ParallelPPORunner(num_envs=4, board_size=8, replay_env_count=1, gru_dim=32)
+        runner.failure_buffers_by_board[8].append({"state": snap, "fill": 0.5, "fails": 0})
+        runner._reset_env_slot(runner.num_envs - 1, active_replay_count=1)
+        self.assertEqual(runner.envs[-1].last_relative_action, 1)
+        self.assertEqual(runner.prev_actions[-1], 1)
+
+        mine_res = mine_greedy_failures_ponr(
+            agent,
+            runner,
+            board_size=6,
+            episodes=2,
+            batch_envs=2,
+            mine_seed=1234,
+        )
+        self.assertEqual(mine_res["episodes"], 2)
+        self.assertFalse(mine_res["aborted"])
+
 
 if __name__ == "__main__":
     unittest.main()

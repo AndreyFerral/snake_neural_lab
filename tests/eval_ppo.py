@@ -200,8 +200,9 @@ def evaluate_ppo(
         replay_env_count=0,
         gru_dim=agent.gru_dim,
     )
-    if eval_runner.h_states.device != agent.device:
-        eval_runner.h_states = eval_runner.h_states.to(agent.device)
+    target_dev = next(net.parameters()).device
+    if eval_runner.h_states.device != target_dev:
+        eval_runner.h_states = eval_runner.h_states.to(target_dev)
 
     slot_ep: list[int] = [-1] * n_slots
     slot_rngs: list[random.Random] = []

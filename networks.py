@@ -548,22 +548,14 @@ class PPORecurrentResNet(nn.Module):
         has_done: bool | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         t_len, bsz = int(fused_tb.shape[0]), int(fused_tb.shape[1])
-        use_hip_fast = (
-            _IS_ROCM_HIP
-            and fused_tb.is_cuda
-            and self.gru.num_layers == 1
-            and not self.gru.bidirectional
-        )
-        if use_hip_fast:
-            pd = prev_dones_tb if (prev_dones_tb is not None and has_done is not False) else None
-            return self._gru_seq_fast(fused_tb, h, pd)
-
-        use_cudnn = not (_IS_ROCM_HIP and fused_tb.is_cuda)
         no_done = (
             prev_dones_tb is None
             or has_done is False
             or (has_done is None and not bool(prev_dones_tb.any().item()))
         )
+        use_cudnn = not (_IS_ROCM_HIP and fused_tb.is_cuda)
+        if _IS_ROCM_HIP and fused_tb.is_cuda and self.gru.num_layers == 1 and not self.gru.bidirectional and not no_done:
+            return self._gru_seq_fast(fused_tb, h, prev_dones_tb)
         with torch.backends.cudnn.flags(enabled=use_cudnn):
             if no_done:
                 return self.gru(fused_tb, h)
