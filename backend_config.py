@@ -91,6 +91,38 @@ PPO_CNN_STRIDE1 = 2
 PPO_CNN_RESBLOCKS = 1
 PPO_HIDDEN_LAYER_1 = 96
 PPO_HIDDEN_LAYER_2 = 48
+# Потенциальные замены/расширения PPO для изолированных 1-by-1 A/B-экспериментов.
+# Базовый GLOBAL_SIGNAL_LABELS (34) для DQN не меняется.
+PPO_CANDIDATE_SIGNAL_LABELS = (
+    "tail_comp_ratio_forward",
+    "tail_comp_ratio_left",
+    "tail_comp_ratio_right",
+    "largest_comp_ratio_forward",
+    "largest_comp_ratio_left",
+    "largest_comp_ratio_right",
+    "tail_food_same_comp_forward",
+    "tail_food_same_comp_left",
+    "tail_food_same_comp_right",
+    "tail_close_score_forward",
+    "tail_close_score_left",
+    "tail_close_score_right",
+    "food_fwd_proj",
+    "food_right_proj",
+    "tail_fwd_proj",
+    "tail_right_proj",
+    "food_bfs_near",
+    "tail_bfs_near",
+    "hunger_slack",
+    "hunger_slack_endgame",
+    "hunger_slack_urgent",
+    "hunger_ramp",
+    "tail_parity_imbal_forward",
+    "tail_parity_imbal_left",
+    "tail_parity_imbal_right",
+    "board_odd",
+    "food_same_parity",
+    "tail_same_parity",
+)
 PPO_EXTRA_SIGNAL_LABELS = (
     "area_ratio_forward",
     "area_ratio_left",
@@ -102,8 +134,105 @@ PPO_EXTRA_SIGNAL_LABELS = (
     "prev_act_forward",
     "prev_act_left",
     "prev_act_right",
+    "food_bfs_dist_norm",
+    "tail_bfs_dist_norm",
 )
-PPO_SIGNAL_LABELS = GLOBAL_SIGNAL_LABELS + PPO_EXTRA_SIGNAL_LABELS
+PPO_LEGACY_SIGNAL_LABELS = GLOBAL_SIGNAL_LABELS + PPO_EXTRA_SIGNAL_LABELS
+ALL_PPO_FEATURE_LABELS = PPO_LEGACY_SIGNAL_LABELS + PPO_CANDIDATE_SIGNAL_LABELS
+PPO_FEATURE_ID_BY_NAME: dict[str, int] = {
+    name: idx for idx, name in enumerate(ALL_PPO_FEATURE_LABELS)
+}
+
+
+def build_ppo_signal_labels(
+    base_labels: tuple[str, ...] | list[str] | None = None,
+    *,
+    replace: dict[str, str | tuple[str, ...] | list[str]] | None = None,
+    remove: tuple[str, ...] | list[str] | set[str] | None = None,
+    add: tuple[str, ...] | list[str] | None = None,
+) -> tuple[str, ...]:
+    """Собирает независимый кортеж PPO-сигналов из зарегистрированного пула признаков."""
+    default_base = globals().get("PPO_SIGNAL_LABELS", PPO_LEGACY_SIGNAL_LABELS)
+    source = tuple(default_base if base_labels is None else base_labels)
+    remove_set = set(remove or ())
+    out: list[str] = []
+    seen: set[str] = set()
+
+    for label in source:
+        if replace and label in replace:
+            repl = replace[label]
+            items = (repl,) if isinstance(repl, str) else tuple(repl)
+            for item in items:
+                if item not in PPO_FEATURE_ID_BY_NAME:
+                    raise ValueError(f"Unknown PPO feature: {item!r}")
+                if item not in seen:
+                    out.append(item)
+                    seen.add(item)
+            continue
+        if label in remove_set:
+            continue
+        if label not in PPO_FEATURE_ID_BY_NAME:
+            raise ValueError(f"Unknown PPO feature: {label!r}")
+        if label not in seen:
+            out.append(label)
+            seen.add(label)
+
+    for item in (add or ()):
+        if item not in PPO_FEATURE_ID_BY_NAME:
+            raise ValueError(f"Unknown PPO feature: {item!r}")
+        if item not in seen:
+            out.append(item)
+            seen.add(item)
+
+    if not out:
+        raise ValueError("PPO signal set must contain at least one feature")
+    return tuple(out)
+
+
+# Боевая схема PPO (A1b_comp_full, 48 сигналов):
+# замена 7 бинарных флагов дробления/слияния на 9 непрерывных компонентных инвариантов.
+PPO_SIGNAL_LABELS = build_ppo_signal_labels(
+    base_labels=PPO_LEGACY_SIGNAL_LABELS,
+    replace={
+        "pocket_split_forward": (
+            "tail_comp_ratio_forward",
+            "tail_food_same_comp_forward",
+            "largest_comp_ratio_forward",
+        ),
+        "pocket_split_left": (
+            "tail_comp_ratio_left",
+            "tail_food_same_comp_left",
+            "largest_comp_ratio_left",
+        ),
+        "pocket_split_right": (
+            "tail_comp_ratio_right",
+            "tail_food_same_comp_right",
+            "largest_comp_ratio_right",
+        ),
+        "board_split": (),
+        "pocket_merge_forward": (),
+        "pocket_merge_left": (),
+        "pocket_merge_right": (),
+    },
+)
+
+
+def ppo_feature_indices(signal_labels: tuple[str, ...] | list[str] | None = None) -> tuple[int, ...]:
+    """Возвращает ID признаков в ALL_PPO_FEATURE_LABELS для Numba-сборщика."""
+    labels = PPO_SIGNAL_LABELS if signal_labels is None else tuple(signal_labels)
+    unknown = [name for name in labels if name not in PPO_FEATURE_ID_BY_NAME]
+    if unknown:
+        raise ValueError(f"Unknown PPO feature labels: {unknown}")
+    return tuple(PPO_FEATURE_ID_BY_NAME[name] for name in labels)
+
+
+def ppo_signal_schema_digest(signal_labels: tuple[str, ...] | list[str] | None = None) -> str:
+    """Короткий детерминированный хеш состава и порядка PPO-сигналов."""
+    import hashlib
+
+    labels = PPO_SIGNAL_LABELS if signal_labels is None else tuple(signal_labels)
+    joined = "|".join(labels).encode("utf-8")
+    return hashlib.blake2b(joined, digest_size=4).hexdigest()
 
 
 STEP_REASON_ORDER = (
@@ -209,6 +338,36 @@ SIGNAL_LABELS = {
     "prev_act_forward": "↩ ↑",
     "prev_act_left": "↩ ←",
     "prev_act_right": "↩ →",
+    "food_bfs_dist_norm": "🍎\u2009🧭",
+    "tail_bfs_dist_norm": "🐍\u2009🧭",
+    "tail_comp_ratio_forward": "🐍📐 ↑",
+    "tail_comp_ratio_left": "🐍📐 ←",
+    "tail_comp_ratio_right": "🐍📐 →",
+    "largest_comp_ratio_forward": "◻️📐 ↑",
+    "largest_comp_ratio_left": "◻️📐 ←",
+    "largest_comp_ratio_right": "◻️📐 →",
+    "tail_food_same_comp_forward": "🍎🐍 ↑",
+    "tail_food_same_comp_left": "🍎🐍 ←",
+    "tail_food_same_comp_right": "🍎🐍 →",
+    "tail_close_score_forward": "🤏% ↑",
+    "tail_close_score_left": "🤏% ←",
+    "tail_close_score_right": "🤏% →",
+    "food_fwd_proj": "🍎 ∠↑",
+    "food_right_proj": "🍎 ∠→",
+    "tail_fwd_proj": "🐍 ∠↑",
+    "tail_right_proj": "🐍 ∠→",
+    "food_bfs_near": "🍎⚡",
+    "tail_bfs_near": "🐍⚡",
+    "hunger_slack": "⏳🧭",
+    "hunger_slack_endgame": "⏳🏁",
+    "hunger_slack_urgent": "⏳⚡",
+    "hunger_ramp": "⏳📈",
+    "tail_parity_imbal_forward": "♟️ ↑",
+    "tail_parity_imbal_left": "♟️ ←",
+    "tail_parity_imbal_right": "♟️ →",
+    "board_odd": "▦ 2k+1",
+    "food_same_parity": "🍎♟️",
+    "tail_same_parity": "🐍♟️",
 }
 
 TERMINAL_REASONS = (

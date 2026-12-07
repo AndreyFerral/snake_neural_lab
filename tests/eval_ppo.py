@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import json
 from pathlib import Path
 import random
@@ -22,11 +22,13 @@ from backend_config import (
     DANGER_START_IDX,
     DIRECTIONS,
     FOOD_REACHABLE_IDX,
+    GLOBAL_SIGNAL_LABELS,
     POCKET_SPLIT_START_IDX,
     PPO_CNN_RESBLOCKS,
     PPO_CNN_STRIDE1,
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
+    PPO_FEATURE_ID_BY_NAME,
     PPO_GRU_DIM,
     PPO_HIDDEN_LAYER_1,
     PPO_HIDDEN_LAYER_2,
@@ -89,11 +91,11 @@ def _classify_failure(
 
     dead_end_counts = []
     for st in window:
-        obs = st["obs"]
+        risk = st.get("risk", st["obs"])
         act = int(st["action"])
-        tb_chosen = float(obs[TAIL_BLOCKED_START_IDX + act]) > 0.5
+        tb_chosen = float(risk[TAIL_BLOCKED_START_IDX + act]) > 0.5
         has_safe_tb_ok = any(
-            float(obs[DANGER_START_IDX + a]) < 0.5 and float(obs[TAIL_BLOCKED_START_IDX + a]) < 0.5
+            float(risk[DANGER_START_IDX + a]) < 0.5 and float(risk[TAIL_BLOCKED_START_IDX + a]) < 0.5
             for a in (0, 1, 2)
         )
         if tb_chosen and has_safe_tb_ok:
@@ -152,6 +154,9 @@ def load_ppo_checkpoint(
         "stride1": int(payload.get("stride1", PPO_CNN_STRIDE1)),
         "resblocks": int(payload.get("resblocks", PPO_CNN_RESBLOCKS)),
     }
+    raw_labels = payload.get("signal_labels")
+    if isinstance(raw_labels, (list, tuple)) and len(raw_labels) > 0:
+        kwargs["signal_labels"] = tuple(str(name) for name in raw_labels)
     if tail_blocked_logit_bias is not None:
         kwargs["tail_blocked_logit_bias"] = float(tail_blocked_logit_bias)
 
@@ -173,9 +178,158 @@ def evaluate_ppo(
     seed: int = 2026,
     diagnose_failures: bool = True,
     max_steps_cap: int | None = None,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     _set_seed(seed)
+    episodes = max(1, int(episodes))
+    n_slots = min(episodes, max(1, int(batch_size) if batch_size is not None else 32))
     victory_score = board_size * board_size - 3
+    ep_cap = max_steps_cap or (board_size * board_size * 100)
+
+    use_ema = bool(getattr(agent, "ema_active", False))
+    net = agent.inference_net if use_ema else agent.online_net
+    net.eval()
+
+    def _ep_rng(ep_id: int) -> random.Random:
+        return random.Random(int(seed) * 1_000_003 + int(ep_id))
+
+    eval_runner = ParallelPPORunner(
+        n_slots,
+        board_size,
+        env_factory=lambda b: SnakeEnv(board_size=b),
+        replay_env_count=0,
+        gru_dim=agent.gru_dim,
+    )
+    if eval_runner.h_states.device != agent.device:
+        eval_runner.h_states = eval_runner.h_states.to(agent.device)
+
+    slot_ep: list[int] = [-1] * n_slots
+    slot_rngs: list[random.Random] = []
+    slot_traces: list[Deque[dict[str, Any]]] = [deque(maxlen=25) for _ in range(n_slots)]
+    for i in range(n_slots):
+        ep_rng = _ep_rng(i)
+        slot_rngs.append(ep_rng)
+        slot_ep[i] = i
+        env = eval_runner.envs[i]
+        env._rng = ep_rng
+        env.reset(return_obs=False)
+        eval_runner.prev_actions[i] = -1
+        eval_runner.h_states[:, i, :].zero_()
+    next_ep = n_slots
+    completed_eps = 0
+    ep_records: list[tuple[int, int, str, list[dict[str, Any]]] | None] = [None] * episodes
+
+    started_at = time.perf_counter()
+    total_steps = 0
+    env_ms_total = 0.0
+    net_ms_total = 0.0
+
+    with torch.inference_mode():
+        while completed_eps < episodes:
+            active_indices = [i for i in range(n_slots) if slot_ep[i] >= 0]
+            if not active_indices:
+                break
+
+            t_env0 = time.perf_counter()
+            states, maps_nhwc = eval_runner._fill_batch_obs_nhwc(agent)
+            risk_states = eval_runner._batch_risk_states
+            env_ms_total += (time.perf_counter() - t_env0) * 1000.0
+
+            t_net0 = time.perf_counter()
+            all_active = len(active_indices) == n_slots
+            if all_active:
+                sig_t = torch.from_numpy(states).to(agent.device)
+                map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(agent.device)
+                logits_t, _, h_next = net.forward_step(sig_t, map_t, eval_runner.h_states)
+                eval_runner.h_states.copy_(h_next)
+            else:
+                idx_np = np.asarray(active_indices, dtype=np.int64)
+                idx_t = torch.from_numpy(idx_np).to(eval_runner.h_states.device)
+                sig_t = torch.from_numpy(states[idx_np]).to(agent.device)
+                map_t = torch.from_numpy(maps_nhwc[idx_np]).permute(0, 3, 1, 2).to(agent.device)
+                logits_t, _, h_next = net.forward_step(
+                    sig_t, map_t, eval_runner.h_states[:, idx_t, :]
+                )
+                eval_runner.h_states[:, idx_t, :] = h_next
+
+            logits_np_batch = logits_t.detach().cpu().numpy().astype(np.float32, copy=False)
+            chosen_actions: list[tuple[int, int, int]] = []
+            for pos, i in enumerate(active_indices):
+                env = eval_runner.envs[i]
+                sig_np = states[i]
+                risk_np = risk_states[i] if risk_states is not None else sig_np
+                logits_np = logits_np_batch[pos]
+                masked_np = agent._masked_policy_logits_np(logits_np, sig_np, risk_sig=risk_np)
+                probs_np = agent._softmax_np(masked_np)
+                if use_ema:
+                    h_ratio = float(env.steps_without_food) / max(
+                        1.0, float(hunger_budget_for(env.score, env.board_size))
+                    )
+                    act, _, greedy = agent._pick_eval_action(
+                        probs_np,
+                        sig_np,
+                        masked_np,
+                        hunger_ratio=h_ratio,
+                        risk_sig=risk_np,
+                        rng=slot_rngs[i],
+                    )
+                else:
+                    act = int(np.argmax(probs_np))
+                    greedy = act
+                chosen_actions.append((i, act, greedy))
+            net_ms_total += (time.perf_counter() - t_net0) * 1000.0
+
+            t_step0 = time.perf_counter()
+            for i, action, raw_greedy in chosen_actions:
+                env = eval_runner.envs[i]
+                old_score = int(env.score)
+                if diagnose_failures:
+                    sig_np = states[i]
+                    risk_np = risk_states[i] if risk_states is not None else sig_np
+                    trace_entry = {
+                        "step": env.step_count + 1,
+                        "score": old_score,
+                        "snake": list(env.snake),
+                        "food": env.food,
+                        "direction": env.direction,
+                        "obs": sig_np.copy(),
+                        "risk": risk_np.copy(),
+                        "ego_nhwc": maps_nhwc[i].copy(),
+                        "action": action,
+                        "raw_greedy": raw_greedy,
+                        "ate_apple": False,
+                    }
+                abs_dir = relative_to_absolute(env.direction, action)
+                env.step(abs_dir, return_obs=False)
+                total_steps += 1
+
+                if diagnose_failures:
+                    trace_entry["ate_apple"] = env.score > old_score
+                    slot_traces[i].append(trace_entry)
+
+                if env.done or env.step_count >= ep_cap:
+                    ep_id = slot_ep[i]
+                    reason = str(env.last_reason if env.done else "step_cap")
+                    trace_list = list(slot_traces[i]) if (diagnose_failures and reason != "victory") else []
+                    ep_records[ep_id] = (int(env.score), int(env.step_count), reason, trace_list)
+                    completed_eps += 1
+                    slot_traces[i].clear()
+                    if next_ep < episodes:
+                        new_rng = _ep_rng(next_ep)
+                        slot_rngs[i] = new_rng
+                        slot_ep[i] = next_ep
+                        env._rng = new_rng
+                        env.reset(return_obs=False)
+                        eval_runner.prev_actions[i] = -1
+                        eval_runner.h_states[:, i, :].zero_()
+                        next_ep += 1
+                    else:
+                        slot_ep[i] = -1
+                        eval_runner.prev_actions[i] = -1
+                else:
+                    eval_runner.prev_actions[i] = action
+            env_ms_total += (time.perf_counter() - t_step0) * 1000.0
+
     scores: list[int] = []
     fill_ratios: list[float] = []
     steps_list: list[int] = []
@@ -183,72 +337,25 @@ def evaluate_ppo(
     failure_classes: Counter[str] = Counter()
     failure_samples: list[dict[str, Any]] = []
 
-    started_at = time.perf_counter()
-    total_steps = 0
-    env_ms_total = 0.0
-    net_ms_total = 0.0
-
-    for ep_idx in range(episodes):
-        env = SnakeEnv(board_size=board_size)
-        env.reset(return_obs=False)
-        agent.reset_live_state()
-        agent.reset_showcase_state()
-        trace: list[dict[str, Any]] = []
-        ep_cap = max_steps_cap or (board_size * board_size * 100)
-
-        while not env.done and env.step_count < ep_cap:
-            t_env0 = time.perf_counter()
-            if agent.global_signal_count == len(PPO_SIGNAL_LABELS):
-                sig = env.get_ppo_signals()
-            elif agent.global_signal_count > len(env.get_extra_signals()):
-                sig = env.get_ppo_signals()[: agent.global_signal_count]
-            else:
-                sig = env.get_extra_signals()
-            ego = env.get_egocentric_map(agent.map_size)
-            env_ms_total += (time.perf_counter() - t_env0) * 1000.0
-
-            t_net0 = time.perf_counter()
-            h_ratio = float(env.steps_without_food) / max(1.0, float(hunger_budget_for(env.score, env.board_size)))
-            action, probs, _, greedy = agent.select_best_action(sig, ego_map=ego, hunger_ratio=h_ratio)
-            net_ms_total += (time.perf_counter() - t_net0) * 1000.0
-
-            raw_greedy = greedy
-            abs_dir = relative_to_absolute(env.direction, action)
-            old_score = env.score
-            t_step0 = time.perf_counter()
-            _, _, _, info = env.step(abs_dir, return_obs=False)
-            env_ms_total += (time.perf_counter() - t_step0) * 1000.0
-            total_steps += 1
-
-            if diagnose_failures:
-                trace.append({
-                    "step": env.step_count,
-                    "score": old_score,
-                    "snake": list(env.snake),
-                    "food": env.food,
-                    "direction": env.direction,
-                    "obs": sig.copy(),
-                    "ego": ego.copy(),
-                    "action": action,
-                    "raw_greedy": raw_greedy,
-                    "ate_apple": env.score > old_score,
-                })
-                if len(trace) > 25:
-                    trace.pop(0)
-
-        reason = str(env.last_reason if env.done else "step_cap")
-        score = int(env.score)
+    for ep_idx, rec in enumerate(ep_records):
+        assert rec is not None
+        score, ep_steps, reason, trace = rec
         scores.append(score)
         fill_ratios.append(float(score + 3) / float(board_size * board_size))
-        steps_list.append(int(env.step_count))
+        steps_list.append(ep_steps)
         reasons[reason] += 1
 
         if diagnose_failures and reason != "victory":
+            for st in trace:
+                if "ego" not in st and "ego_nhwc" in st:
+                    st["ego"] = np.ascontiguousarray(st["ego_nhwc"].transpose(2, 0, 1))
             if agent.effective_tail_bias() != 0.0:
                 saved_bias = agent.tail_blocked_logit_bias
                 agent.tail_blocked_logit_bias = 0.0
                 for st in trace:
-                    _, _, _, rg = agent.select_best_action(st["obs"], ego_map=st["ego"])
+                    _, _, _, rg = agent.select_best_action(
+                        st["obs"], ego_map=st["ego"], risk_sig=st.get("risk")
+                    )
                     st["raw_greedy"] = rg
                 agent.tail_blocked_logit_bias = saved_bias
             fclass = _classify_failure(trace, reason, board_size, agent.map_size)
@@ -258,7 +365,7 @@ def evaluate_ppo(
                     "ep": ep_idx,
                     "score": score,
                     "fill_pct": round(100.0 * (score + 3) / (board_size * board_size), 1),
-                    "steps": int(env.step_count),
+                    "steps": ep_steps,
                     "reason": reason,
                     "class": fclass,
                 })
@@ -305,6 +412,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         board_size=args.board_size,
         seed=args.seed,
         diagnose_failures=not args.fast,
+        batch_size=args.batch_size,
     )
     report["checkpoint"] = str(ckpt)
     report["use_best_net"] = bool(args.best)
@@ -330,6 +438,7 @@ def cmd_multiboard(args: argparse.Namespace) -> None:
                 board_size=bs,
                 seed=args.seed,
                 diagnose_failures=True,
+                batch_size=args.batch_size,
             )
             results.append(rep)
             print(
@@ -357,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--episodes", type=int, default=200)
     p_eval.add_argument("--seed", type=int, default=2026)
     p_eval.add_argument("--tail-bias", type=float, default=None)
+    p_eval.add_argument("--batch-size", type=int, default=None)
     p_eval.add_argument("--fast", action="store_true")
     p_eval.add_argument("--out", default=None)
     p_eval.set_defaults(func=cmd_eval)
@@ -373,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mb.add_argument("--ep35", type=int, default=5)
     p_mb.add_argument("--seed", type=int, default=2026)
     p_mb.add_argument("--tail-bias", type=float, default=None)
+    p_mb.add_argument("--batch-size", type=int, default=None)
     p_mb.add_argument("--out", default=None)
     p_mb.set_defaults(func=cmd_multiboard)
 

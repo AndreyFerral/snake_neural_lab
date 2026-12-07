@@ -10,12 +10,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend_config import (
+    ALL_PPO_FEATURE_LABELS,
     APPLE_REWARD,
     DEATH_PENALTY,
     GLOBAL_SIGNAL_LABELS,
+    PPO_LEGACY_SIGNAL_LABELS,
     PPO_MAP_CHANNELS,
     PPO_MAP_SIZE,
     PPO_SIGNAL_LABELS,
+    build_ppo_signal_labels,
 )
 from snake_env import SnakeEnv, relative_to_absolute
 
@@ -196,17 +199,33 @@ class TestSnakeEnv(unittest.TestCase):
         self.assertGreater(float(ratios[2]), 0.8)
 
         ppo_obs = env.get_ppo_signals()
-        self.assertEqual(len(PPO_SIGNAL_LABELS), 44)
+        self.assertEqual(len(PPO_SIGNAL_LABELS), 48)
         self.assertEqual(ppo_obs.shape, (len(PPO_SIGNAL_LABELS),))
-        self.assertTrue(np.array_equal(ppo_obs[: len(GLOBAL_SIGNAL_LABELS)], dqn_obs))
-        self.assertTrue(np.array_equal(ppo_obs[len(GLOBAL_SIGNAL_LABELS) : len(GLOBAL_SIGNAL_LABELS) + 3], ratios))
-        # Scale-invariant signals + Gen-2 hunger_ratio + prev_action one-hot
-        fill_ratio, food_dist_norm, tail_dist_norm = ppo_obs[37:40]
-        self.assertAlmostEqual(float(fill_ratio), 3.0 / 100.0, places=5)
-        self.assertAlmostEqual(float(food_dist_norm), (7 + 3) / 18.0, places=5)
-        self.assertAlmostEqual(float(tail_dist_norm), 2.0 / 18.0, places=5)
-        self.assertEqual(float(ppo_obs[40]), 0.0)
-        self.assertTrue(np.allclose(ppo_obs[41:44], np.zeros(3, dtype=np.float32)))
+        dqn_idx = {name: i for i, name in enumerate(GLOBAL_SIGNAL_LABELS)}
+        ppo_idx = {name: i for i, name in enumerate(PPO_SIGNAL_LABELS)}
+        for name, d_i in dqn_idx.items():
+            if name in ppo_idx:
+                self.assertEqual(float(ppo_obs[ppo_idx[name]]), float(dqn_obs[d_i]))
+        self.assertNotIn("board_split", ppo_idx)
+        self.assertNotIn("pocket_split_forward", ppo_idx)
+        self.assertNotIn("pocket_merge_forward", ppo_idx)
+        for comp_name in ("tail_comp_ratio_forward", "tail_food_same_comp_forward", "largest_comp_ratio_forward"):
+            self.assertIn(comp_name, ppo_idx)
+        self.assertTrue(
+            np.array_equal(
+                np.array([ppo_obs[ppo_idx[f"area_ratio_{d}"]] for d in ("forward", "left", "right")], dtype=np.float32),
+                ratios,
+            )
+        )
+        # Scale-invariant signals + Gen-2 hunger_ratio + prev_action one-hot + BFS corridor distances
+        self.assertAlmostEqual(float(ppo_obs[ppo_idx["fill_ratio"]]), 3.0 / 100.0, places=5)
+        self.assertAlmostEqual(float(ppo_obs[ppo_idx["food_dist_norm"]]), (7 + 3) / 18.0, places=5)
+        self.assertAlmostEqual(float(ppo_obs[ppo_idx["tail_dist_norm"]]), 2.0 / 18.0, places=5)
+        self.assertEqual(float(ppo_obs[ppo_idx["hunger_ratio"]]), 0.0)
+        for prev_name in ("prev_act_forward", "prev_act_left", "prev_act_right"):
+            self.assertEqual(float(ppo_obs[ppo_idx[prev_name]]), 0.0)
+        self.assertAlmostEqual(float(ppo_obs[ppo_idx["food_bfs_dist_norm"]]), 10.0 / 100.0, places=5)
+        self.assertAlmostEqual(float(ppo_obs[ppo_idx["tail_bfs_dist_norm"]]), 4.0 / 100.0, places=5)
         self.assertEqual(PPO_MAP_SIZE, 19)
         self.assertEqual(PPO_MAP_CHANNELS, 6)
 
@@ -216,11 +235,16 @@ class TestSnakeEnv(unittest.TestCase):
 
         self.assertTrue(NUMBA_AVAILABLE)
         _rnd.seed(12345)
+        shared_pairs = [
+            (PPO_SIGNAL_LABELS.index(name), i)
+            for i, name in enumerate(GLOBAL_SIGNAL_LABELS)
+            if name in PPO_SIGNAL_LABELS
+        ]
         for board_size in (10, 15, 20):
             env = SnakeEnv(board_size=board_size)
             env.reset(return_obs=False)
             for step_i in range(120):
-                # Fused PPO call (computes 34 base + 3 area + 3 scale + 11x11 ego map)
+                # Fused PPO call (computes 48 A1b PPO signals + 19x19 ego map)
                 env._clear_observation_cache()
                 ppo_sig = env.get_ppo_signals().copy()
                 ego_fused = env.get_egocentric_map().copy()
@@ -230,12 +254,15 @@ class TestSnakeEnv(unittest.TestCase):
                 base_sig = env.get_extra_signals().copy()
                 ego_sep = env.get_egocentric_map().copy()
 
-                self.assertEqual(ppo_sig.shape, (44,))
+                self.assertEqual(ppo_sig.shape, (48,))
                 self.assertEqual(ego_fused.shape, (PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_MAP_SIZE))
-                self.assertTrue(
-                    np.allclose(ppo_sig[:34], base_sig, atol=1e-6),
-                    f"Base signal mismatch on {board_size}x{board_size} step {step_i}",
-                )
+                for p_i, b_i in shared_pairs:
+                    self.assertAlmostEqual(
+                        float(ppo_sig[p_i]),
+                        float(base_sig[b_i]),
+                        places=6,
+                        msg=f"Base signal mismatch on {board_size}x{board_size} step {step_i}",
+                    )
                 self.assertTrue(
                     np.allclose(ego_fused, ego_sep, atol=1e-6),
                     f"Ego map mismatch on {board_size}x{board_size} step {step_i}",
@@ -252,6 +279,351 @@ class TestSnakeEnv(unittest.TestCase):
                 _, _, done, _ = env.step(chosen, return_obs=False)
                 if done:
                     env.reset(return_obs=False)
+
+    def test_victory_move_not_tail_blocked_and_bfs_detour_signals(self) -> None:
+        # 1. Final apple filling the entire board (victory) must not set tail_blocked=1 or area_ratio=0
+        env = SnakeEnv(board_size=10)
+        env.reset(return_obs=False)
+        path = []
+        for y in range(10):
+            xs = range(10) if y % 2 == 0 else range(9, -1, -1)
+            path.extend((x, y) for x in xs)
+        # On 10x10 (last row y=9 is odd -> ends at (0, 9)), pick food=(0, 9), head=(1, 9), tail=(0, 0)
+        body = list(reversed(path[:-1]))
+        self.assertEqual(len(body), 99)
+        self.assertEqual(body[0], (1, 9))
+        env.snake = body
+        env.direction = 3  # LEFT toward (0, 9)
+        env.food = (0, 9)
+        env.score = 96
+        env._clear_observation_cache()
+        ppo_idx = {name: i for i, name in enumerate(PPO_SIGNAL_LABELS)}
+        ppo_win = env.get_ppo_signals()
+        self.assertEqual(float(ppo_win[ppo_idx["tail_blocked_forward"]]), 0.0)
+        self.assertEqual(float(ppo_win[ppo_idx["partition_forward"]]), 0.0)
+        self.assertEqual(float(ppo_win[ppo_idx["tail_comp_ratio_forward"]]), 1.0)
+        self.assertEqual(float(ppo_win[ppo_idx["tail_food_same_comp_forward"]]), 1.0)
+        self.assertEqual(float(ppo_win[ppo_idx["largest_comp_ratio_forward"]]), 1.0)
+        self.assertEqual(float(ppo_win[ppo_idx["area_ratio_forward"]]), 1.0)
+        self.assertEqual(env.relative_move_risks()["forward"]["tail_blocked"], 0.0)
+
+        # 2. Detour around snake body yields true BFS corridor length > Manhattan
+        env2 = SnakeEnv(board_size=5)
+        env2.reset(return_obs=False)
+        env2.snake = [(1, 2), (2, 2), (2, 3), (2, 4), (3, 4), (4, 4)]
+        env2.direction = 0
+        env2.food = (3, 2)
+        env2.score = 3
+        env2._clear_observation_cache()
+        ppo_detour = env2.get_ppo_signals()
+        self.assertAlmostEqual(float(ppo_detour[ppo_idx["food_bfs_dist_norm"]]), 4.0 / 25.0, places=5)
+        self.assertGreater(float(ppo_detour[ppo_idx["tail_bfs_dist_norm"]]), 0.0)
+        self.assertLess(float(ppo_detour[ppo_idx["tail_bfs_dist_norm"]]), 1.0)
+        self.assertTrue(np.all(np.isfinite(ppo_detour)))
+
+    def test_batch_ppo_v2_matches_single_env_signals(self) -> None:
+        import torch
+        from ppo_agent import PPOAgent, ParallelPPORunner
+
+        agent = PPOAgent(device=torch.device("cpu"))
+        runner = ParallelPPORunner(4, 10, board_sizes=(10, 10, 15, 15), replay_env_count=0)
+        for idx, env in enumerate(runner.envs):
+            env.reset(return_obs=False)
+            for _ in range(idx * 5 + 3):
+                _, _, d, _ = env.step(env.direction, return_obs=False)
+                if d:
+                    env.reset(return_obs=False)
+            runner.prev_actions[idx] = int(getattr(env, "last_relative_action", -1))
+        states, _ = runner._fill_batch_obs_nhwc(agent)
+        self.assertEqual(states.shape, (4, len(PPO_SIGNAL_LABELS)))
+        for idx, env in enumerate(runner.envs):
+            env._clear_observation_cache()
+            single = env.get_ppo_signals()
+            self.assertTrue(np.allclose(states[idx], single, atol=1e-5))
+
+    def test_ppo_candidate_feature_pool_and_split_invariants(self) -> None:
+        from snake_bfs_numba import PPO_FEATURE_POOL_SIZE
+
+        self.assertEqual(len(ALL_PPO_FEATURE_LABELS), 74)
+        self.assertEqual(PPO_FEATURE_POOL_SIZE, 74)
+        with self.assertRaises(ValueError):
+            build_ppo_signal_labels(add=("unknown_signal",))
+
+        # 1. Cut-through split between two pockets adjacent to next_idx:
+        # area_ratio sees 1.00 (sum of both), partition=0, tail_blocked=0,
+        # while tail_comp_ratio < 1.0 and tail_food_same_comp == 0.0!
+        env = SnakeEnv(board_size=7)
+        env.reset(return_obs=False)
+        # Moving DOWN to (3, 2) seals column x=3 across y=0..6:
+        # left pocket (x=0..2) has 21 empty cells + food=(1, 3),
+        # right pocket (x=4..5) has 8 empty cells + tail_target=(4, 3).
+        env.snake = [
+            (3, 1), (3, 0), (4, 0), (5, 0), (6, 0), (6, 1), (6, 2),
+            (6, 3), (6, 4), (6, 5), (6, 6), (5, 6), (4, 6), (3, 6),
+            (3, 5), (3, 4), (3, 3), (4, 3), (4, 4),
+        ]
+        env.direction = 2  # DOWN toward (3,2)
+        env.food = (1, 3)
+        env.score = len(env.snake) - 3
+        env.steps_without_food = 10
+        env._clear_observation_cache()
+
+        pool = env.get_ppo_feature_pool()
+        idx_map = {name: i for i, name in enumerate(ALL_PPO_FEATURE_LABELS)}
+        # Forward action (0 -> (3, 2)) splits Left(21 + food) from Right(9 + tail) out of 30 empty cells:
+        self.assertEqual(float(pool[idx_map["danger_forward"]]), 0.0)
+        self.assertEqual(float(pool[idx_map["tail_blocked_forward"]]), 0.0)
+        self.assertEqual(float(pool[idx_map["partition_forward"]]), 0.0)
+        self.assertAlmostEqual(float(pool[idx_map["area_ratio_forward"]]), 1.0, places=5)
+        self.assertAlmostEqual(float(pool[idx_map["tail_comp_ratio_forward"]]), 9.0 / 30.0, places=4)
+        self.assertAlmostEqual(float(pool[idx_map["largest_comp_ratio_forward"]]), 21.0 / 30.0, places=4)
+        self.assertEqual(float(pool[idx_map["tail_food_same_comp_forward"]]), 0.0)
+
+        # Unit projections: food=(1,3) from head=(3,1) facing DOWN -> dx=-2 (right=+2), dy=+2 (fwd=+2)
+        self.assertAlmostEqual(float(pool[idx_map["food_fwd_proj"]]), np.sqrt(0.5), places=4)
+        self.assertAlmostEqual(float(pool[idx_map["food_right_proj"]]), np.sqrt(0.5), places=4)
+        self.assertAlmostEqual(
+            float(pool[idx_map["tail_fwd_proj"]]) ** 2 + float(pool[idx_map["tail_right_proj"]]) ** 2,
+            1.0,
+            places=4,
+        )
+        self.assertGreater(float(pool[idx_map["food_bfs_near"]]), 0.0)
+        self.assertLess(float(pool[idx_map["food_bfs_near"]]), 1.0)
+        self.assertGreater(float(pool[idx_map["tail_bfs_near"]]), 0.0)
+        self.assertGreater(float(pool[idx_map["hunger_slack"]]), 0.0)
+        self.assertEqual(float(pool[idx_map["hunger_slack_endgame"]]), 0.0)  # fill=20/49 < 0.55
+        self.assertGreaterEqual(float(pool[idx_map["hunger_slack_urgent"]]), 0.0)
+        self.assertEqual(float(pool[idx_map["hunger_ramp"]]), 0.0)  # steps=10 << 0.55*budget
+        self.assertEqual(float(pool[idx_map["board_odd"]]), 1.0)
+        self.assertEqual(float(pool[idx_map["food_same_parity"]]), 1.0)
+        self.assertEqual(float(pool[idx_map["tail_same_parity"]]), 1.0)
+        # Right pocket has (5E, 4O) and next_idx=(3,2) is O -> cnt_opp=5 == cnt_same+1 -> 0 stranded
+        self.assertEqual(float(pool[idx_map["tail_parity_imbal_forward"]]), 0.0)
+        self.assertTrue(np.all(np.isfinite(pool)))
+
+        # 1b. Odd checkerboard trap on 5x5: tail reachable (tail_blocked=0), yet tail component has 2E vs 1O
+        # from E next_idx -> 1 cell physically stranded -> tail_parity_imbal_forward = 1 / 7.
+        env_p = SnakeEnv(board_size=5)
+        env_p.reset(return_obs=False)
+        env_p.snake = [
+            (1, 2), (2, 2), (2, 1), (1, 1), (1, 0), (2, 0),
+            (3, 0), (4, 0), (4, 1), (3, 1), (3, 2), (4, 2),
+            (4, 3), (3, 3), (2, 3), (2, 4), (1, 4), (1, 3),
+        ]
+        env_p.direction = 3  # LEFT -> fwd=(0,2)
+        env_p.food = (4, 4)
+        env_p.score = len(env_p.snake) - 3
+        env_p._clear_observation_cache()
+        pool_p = env_p.get_ppo_feature_pool()
+        self.assertEqual(float(pool_p[idx_map["board_odd"]]), 1.0)
+        self.assertEqual(float(pool_p[idx_map["food_same_parity"]]), 0.0)  # (1,2)=O vs (4,4)=E
+        self.assertEqual(float(pool_p[idx_map["tail_same_parity"]]), 0.0)  # (1,2)=O vs (1,3)=E
+        self.assertEqual(float(pool_p[idx_map["tail_blocked_forward"]]), 0.0)
+        self.assertAlmostEqual(float(pool_p[idx_map["tail_parity_imbal_forward"]]), 1.0 / 7.0, places=4)
+        self.assertEqual(float(pool_p[idx_map["tail_parity_imbal_right"]]), 1.0)  # collision -> 1.0
+
+        # Even 6x6 board -> board_odd == 0.0
+        env_even = SnakeEnv(board_size=6)
+        env_even.reset(return_obs=False)
+        self.assertEqual(float(env_even.get_ppo_feature_pool()[idx_map["board_odd"]]), 0.0)
+
+        # 2. Custom schema extraction matches between single-env and Numba batch kernel
+        import torch
+        from ppo_agent import PPOAgent, ParallelPPORunner
+
+        custom_labels = build_ppo_signal_labels(
+            base_labels=PPO_LEGACY_SIGNAL_LABELS,
+            replace={
+                "food_ahead": ("food_fwd_proj", "food_right_proj"),
+                "food_left": (),
+                "food_right": (),
+                "food_behind": (),
+                "pocket_split_forward": ("tail_comp_ratio_forward",),
+                "pocket_split_left": ("tail_comp_ratio_left",),
+                "pocket_split_right": ("tail_comp_ratio_right",),
+            },
+            remove=("endgame", "hunger_high", "hunger_critical"),
+            add=("hunger_slack", "tail_food_same_comp_forward"),
+        )
+        c_agent = PPOAgent(signal_labels=custom_labels, device=torch.device("cpu"))
+        c_runner = ParallelPPORunner(3, 10, board_sizes=(10, 10, 15), replay_env_count=0)
+        c_runner.envs[0].load_state(env.export_state())
+        b_states, _ = c_runner._fill_batch_obs_nhwc(c_agent)
+        self.assertEqual(b_states.shape, (3, len(custom_labels)))
+        self.assertEqual(c_runner._batch_risk_states.shape, (3, 34))
+        self.assertTrue(np.allclose(b_states[0], env.get_ppo_signals(signal_labels=custom_labels), atol=1e-5))
+
+        # 3. Precomputed Numba tdist agrees exactly with _evaluate_ppo_pre_step_risks
+        from dqn_agent import evaluate_pre_step_risks
+        from ppo_agent import _evaluate_ppo_pre_step_risks
+
+        risks_arr = c_runner._batch_risk_states
+        tds = c_runner._batch_tail_dists
+        self.assertIsNotNone(tds)
+        for bi, b_env in enumerate(c_runner.envs):
+            for act in (0, 1, 2):
+                self.assertEqual(
+                    _evaluate_ppo_pre_step_risks(b_env, risks_arr[bi], act, precomputed_tail_dist=int(tds[bi])),
+                    evaluate_pre_step_risks(b_env, risks_arr[bi], act),
+                )
+
+    def test_fast_o1_buffers_and_parallel_rhgrid_parity(self) -> None:
+        from collections import deque
+        import random
+        import torch
+        from ppo_agent import PPOAgent, ParallelPPORunner
+
+        # 1. _would_hit_self normal vs doubled tail + O(1) recent_heads eviction
+        env = SnakeEnv(board_size=10, rng=random.Random(17))
+        env.reset()
+        env.snake = [(5, 2), (4, 2), (3, 2), (2, 2)]
+        env.direction = 1  # RIGHT
+
+        # Before eating: tail=(2, 2) is distinct from (3, 2)
+        self.assertFalse(env._would_hit_self((2, 2), will_grow=False))
+        self.assertTrue(env._would_hit_self((2, 2), will_grow=True))
+        self.assertTrue(env._would_hit_self((4, 2), will_grow=False))
+
+        # Doubled tail: occ[(2, 2)] == 2 -> moving onto tail is fatal even without growth,
+        # and advancing one non-eating step decrements occ[(2, 2)] from 2 to 1.
+        env.snake = [(5, 2), (4, 2), (3, 2), (2, 2), (2, 2)]
+        env.direction = 1
+        env.food = (0, 0)
+        self.assertTrue(env._would_hit_self((2, 2), will_grow=False))
+        _, _, done, _ = env.step(2)  # head -> (5, 3), pops one (2, 2)
+        self.assertFalse(done)
+        self.assertEqual(env.snake, [(5, 3), (5, 2), (4, 2), (3, 2), (2, 2)])
+        self.assertFalse(env._would_hit_self((2, 2), will_grow=False))
+        self.assertTrue(env._would_hit_self((3, 2), will_grow=False))
+
+        env.snake = [(5, 2), (4, 2), (3, 2), (2, 2)]
+        env.direction = 1  # RIGHT
+        env.food = (5, 3)  # eaten on first step DOWN
+        env.recent_heads = deque(maxlen=env.recent_heads.maxlen)
+        score_before = env.score
+
+        loop_moves = (
+            2, 2, 2,     # down: (5,3), (5,4), (5,5)
+            3, 3, 3,     # left: (4,5), (3,5), (2,5)
+            0, 0, 0,     # up:   (2,4), (2,3), (2,2)
+            1, 1, 1,     # right:(3,2), (4,2), (5,2)
+        )
+        for step_idx in range(28):
+            act = loop_moves[step_idx % len(loop_moves)]
+            _, _, done, _ = env.step(act)
+            self.assertFalse(done)
+            if step_idx == 0:
+                self.assertEqual(len(env.snake), 5)
+                self.assertEqual(env.score, score_before + 1)
+
+            _, _, rh_grid = env._fast_batch_views()
+            self.assertEqual(rh_grid.shape, (100,))
+            for y in range(10):
+                for x in range(10):
+                    self.assertEqual(int(rh_grid[y * 10 + x]), env.recent_heads.count((x, y)))
+
+            clone = SnakeEnv(board_size=10)
+            clone.load_state(env.export_state())
+            np.testing.assert_array_equal(env.get_egocentric_map(), clone.get_egocentric_map())
+            np.testing.assert_array_equal(env.get_ppo_signals(), clone.get_ppo_signals())
+
+        # External setter mutation must invalidate sync revision & buffers
+        prev_rev = env._fast_sync_rev
+        env.snake = [(1, 1), (1, 2), (1, 3)]
+        env.tail_track = [(9, 9)]
+        env.recent_heads = [(1, 1), (1, 1), (1, 2)]
+        self.assertGreater(env._fast_sync_rev, prev_rev)
+        s_xy, tt_xy, rh_grid = env._fast_batch_views()
+        self.assertEqual(tuple(map(tuple, s_xy.tolist())), ((1, 1), (1, 2), (1, 3)))
+        self.assertEqual(tuple(map(tuple, tt_xy.tolist())), ((9, 9),))
+        self.assertEqual(int(rh_grid[1 * 10 + 1]), 2)
+        self.assertEqual(int(rh_grid[2 * 10 + 1]), 1)
+
+        # 2. Mixed-board ParallelPPORunner fast rhgrid parity + slot cache invalidation
+        torch.manual_seed(11)
+        agent = PPOAgent(num_envs=3, gru_dim=32)
+        runner = ParallelPPORunner(
+            num_envs=3,
+            board_size=10,
+            board_sizes=(10, 14, 20),
+            replay_env_count=0,
+            gru_dim=32,
+        )
+        runner.reset_all()
+        for step_idx in range(6):
+            states, maps_nhwc = runner._fill_batch_obs_nhwc(agent)
+            risks = runner._batch_risk_states
+            self.assertIsNotNone(risks)
+            for bi, b_env in enumerate(runner.envs):
+                np.testing.assert_array_equal(states[bi], b_env.get_ppo_signals())
+                np.testing.assert_array_equal(maps_nhwc[bi], b_env.get_egocentric_map().transpose(1, 2, 0))
+                np.testing.assert_array_equal(risks[bi], b_env.get_extra_signals())
+            for bi, b_env in enumerate(runner.envs):
+                # Place food right ahead on iteration 2 to cover apple growth in batch runner
+                if step_idx == 2:
+                    hx, hy = b_env.snake[0]
+                    # relative action 0 = straight along current direction
+                    vx, vy = ((0, -1), (1, 0), (0, 1), (-1, 0))[b_env.direction]
+                    cand = (hx + vx, hy + vy)
+                    if 0 <= cand[0] < b_env.board_size and 0 <= cand[1] < b_env.board_size and cand not in b_env.snake:
+                        b_env.food = cand
+                abs_dir = relative_to_absolute(b_env.direction, 0)
+                _, _, done, _ = b_env.step(abs_dir)
+                if done:
+                    b_env.reset()
+                    runner.prev_actions[bi] = -1
+                else:
+                    runner.prev_actions[bi] = 0
+
+        # Mutate slot 1 externally (same snake length, different positions) and check cache invalidation
+        runner.envs[1].snake = [(2, 2), (2, 3), (2, 4)]
+        runner.envs[1].recent_heads = [(2, 2), (2, 2), (2, 2)]
+        runner.prev_actions[1] = runner.envs[1].last_relative_action
+        states_mut, maps_mut = runner._fill_batch_obs_nhwc(agent)
+        np.testing.assert_array_equal(states_mut[1], runner.envs[1].get_ppo_signals())
+        np.testing.assert_array_equal(maps_mut[1], runner.envs[1].get_egocentric_map().transpose(1, 2, 0))
+
+    def test_eval_ppo_batch_determinism(self) -> None:
+        import torch
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import eval_ppo
+        from ppo_agent import PPOAgent, PPO_EMA_MIN_UPDATES
+
+        torch.manual_seed(123)
+        agent = PPOAgent(num_envs=4, gru_dim=32)
+
+        for use_ema in (False, True):
+            if use_ema:
+                agent.ema_policy_state = {
+                    k: v.detach().clone() for k, v in agent.online_net.state_dict().items()
+                }
+                agent.ema_updates = PPO_EMA_MIN_UPDATES
+                agent.sync_inference_net()
+            else:
+                agent.ema_policy_state = None
+                agent.ema_updates = 0
+
+            res_seq = eval_ppo.evaluate_ppo(
+                agent,
+                episodes=6,
+                board_size=8,
+                seed=2026,
+                diagnose_failures=True,
+                batch_size=1,
+            )
+            res_batched = eval_ppo.evaluate_ppo(
+                agent,
+                episodes=6,
+                board_size=8,
+                seed=2026,
+                diagnose_failures=True,
+                batch_size=4,
+            )
+            self.assertLess(res_seq["victories"], 6)
+            for key in ("victories", "win_rate_pct", "avg_score", "avg_steps", "reasons", "failure_classes", "failure_samples"):
+                self.assertEqual(res_seq[key], res_batched[key])
 
 
 if __name__ == "__main__":

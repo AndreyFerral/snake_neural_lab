@@ -705,6 +705,10 @@ class SnakeLabApp {
           this.cancelWeightClone();
           return;
         }
+        if (action === "cancel-delete") {
+          this.disarmWeightDeleteConfirm();
+          return;
+        }
         const row = actionBtn.closest("[data-weight-file]");
         const filename = row?.getAttribute("data-weight-file") || "";
         if (!filename) return;
@@ -733,7 +737,11 @@ class SnakeLabApp {
       }
       const row = target.closest(".weight-row[data-weight-file]");
       const filename = row?.getAttribute("data-weight-file") || "";
-      if (!filename || this.weightRenamingFile === filename) return;
+      if (!filename || this.weightRenamingFile === filename || this.weightCloningDraft?.sourceFile === filename) return;
+      if (this.weightDeleteConfirmFile === filename) {
+        this.disarmWeightDeleteConfirm();
+        return;
+      }
       this.disarmWeightDeleteConfirm();
       const activeName = String(this.state?.weights?.active ?? "");
       if (filename !== activeName) {
@@ -810,6 +818,21 @@ class SnakeLabApp {
         event.preventDefault();
         event.stopPropagation();
         this.cancelWeightRename();
+      } else if (this.weightDeleteConfirmFile) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.disarmWeightDeleteConfirm();
+      }
+    });
+    this.weightFileList?.addEventListener("input", (event) => {
+      const input = event.target instanceof HTMLInputElement ? event.target : null;
+      if (!input || !input.classList.contains("weight-rename-input")) return;
+      input.classList.remove("is-invalid");
+      input.removeAttribute("title");
+      const form = input.closest(".weight-rename-form");
+      const preview = form?.querySelector(".weight-preview-filename");
+      if (preview) {
+        preview.textContent = this.formatWeightFilenamePreview(input.value);
       }
     });
     this.deathStepTimeline?.addEventListener("click", (event) => {
@@ -975,7 +998,16 @@ class SnakeLabApp {
     }
     const carryDeferredFields = () => {
       DEFERRED_STATE_FIELDS.forEach((key) => { if (!(key in nextState) && key in previousState) nextState[key] = previousState[key]; });
-      if (!("weights" in nextState) && "weights" in previousState) nextState.weights = previousState.weights;
+      if (!("weights" in nextState) && "weights" in previousState) {
+        nextState.weights = previousState.weights;
+      } else if (
+        nextState.weights
+        && !Array.isArray(nextState.weights.files)
+        && Array.isArray(previousState.weights?.files)
+        && nextState.agent_kind === previousState.agent_kind
+      ) {
+        nextState.weights = { ...nextState.weights, files: previousState.weights.files };
+      }
       if (previousState.network && !nextState.network) nextState.network = previousState.network;
     };
     const previousFrameId = Number(previousState.frame_id ?? -1);
@@ -1004,6 +1036,14 @@ class SnakeLabApp {
     if (Number.isFinite(previousFrameId) && Number.isFinite(nextFrameId) && nextFrameId < previousFrameId) return previousState;
     const merged = { ...previousState, ...frameState };
     FRAME_PRESERVED_FIELDS.forEach((key) => { if (key in previousState) merged[key] = previousState[key]; });
+    if (
+      frameState.weights
+      && !Array.isArray(frameState.weights.files)
+      && Array.isArray(previousState.weights?.files)
+      && frameState.agent_kind === previousState.agent_kind
+    ) {
+      merged.weights = { ...frameState.weights, files: previousState.weights.files };
+    }
     return merged;
   }
 
@@ -1066,12 +1106,13 @@ class SnakeLabApp {
   }
 
   async refreshState(options = {}) {
-    if ((this.pendingCommands > 0 || this.restartWatchActive) && !options.forceDetails && !options.forceNetwork) return;
+    if ((this.pendingCommands > 0 || this.restartWatchActive) && !options.forceDetails && !options.forceNetwork && !options.forceWeights) return;
     if (this.isFetching) {
-      if (options.forceDetails || options.forceNetwork) {
+      if (options.forceDetails || options.forceNetwork || options.forceWeights) {
         this.pendingForceRefresh = {
           forceDetails: Boolean(this.pendingForceRefresh?.forceDetails || options.forceDetails),
           forceNetwork: Boolean(this.pendingForceRefresh?.forceNetwork || options.forceNetwork),
+          forceWeights: Boolean(this.pendingForceRefresh?.forceWeights || options.forceWeights),
         };
       }
       return;
@@ -1094,11 +1135,12 @@ class SnakeLabApp {
         : (now - this.lastNetworkPayloadAt >= networkPayloadMs);
       const shouldFetchNetwork = Boolean(options.forceNetwork) || (this.shouldUseNetworkVisuals() && (!previousNetwork || (!samePausedNetwork && (!this.state?.running || networkDue))));
       const shouldFetchDetails = Boolean(options.forceDetails) || !previousState || !this.state?.running || (detailPayloadMs === 0 ? currentFrameId !== this.lastNetworkFrameId : now - this.lastDetailPayloadAt >= detailPayloadMs);
+      const shouldFetchWeights = Boolean(options.forceWeights || !previousState || this.weightPopoverOpen);
       // При подключённом SSE во время живого обучения кадры и stats уже идут потоком — не делаем пустой /api/state?network=0&details=0
-      if (this.sseConnected && liveTraining && !shouldFetchNetwork && !shouldFetchDetails) {
+      if (this.sseConnected && liveTraining && !shouldFetchNetwork && !shouldFetchDetails && !shouldFetchWeights) {
         return;
       }
-      const nextState = await apiJson(`/api/state?network=${shouldFetchNetwork ? "1" : "0"}&details=${shouldFetchDetails ? "1" : "0"}`, { timeoutMs: 3500 });
+      const nextState = await apiJson(`/api/state?network=${shouldFetchNetwork ? "1" : "0"}&details=${shouldFetchDetails ? "1" : "0"}&weights=${shouldFetchWeights ? "1" : "0"}`, { timeoutMs: 3500 });
       if (fetchEpoch !== this.commandEpoch) return;
       if (nextState.boot_id) {
         if (this.backendBootId && nextState.boot_id !== this.backendBootId) {
@@ -1418,13 +1460,38 @@ class SnakeLabApp {
   }
 
   formatWeightFileCount(count) {
-    const n = Math.abs(Number(count) || 0);
+    const n = Math.abs(Math.trunc(Number(count) || 0));
     const mod100 = n % 100;
     const mod10 = n % 10;
     if (mod100 >= 11 && mod100 <= 14) return `${n} файлов`;
     if (mod10 === 1) return `${n} файл`;
     if (mod10 >= 2 && mod10 <= 4) return `${n} файла`;
     return `${n} файлов`;
+  }
+
+  formatWeightEpisodeCount(count) {
+    const n = Math.max(0, Math.trunc(Number(count) || 0));
+    return `Эпизод ${n.toLocaleString("ru-RU")}`;
+  }
+
+  formatWeightFilenamePreview(rawName) {
+    const agentKind = this.state?.agent_kind === "dqn" ? "dqn" : "ppo";
+    let slug = String(rawName ?? "").trim();
+    if (slug.toLowerCase().endsWith(".pt")) {
+      slug = slug.slice(0, -3).trim();
+    }
+    const prefix = `snake_${agentKind}_`;
+    if (slug.toLowerCase().startsWith(prefix.toLowerCase())) {
+      slug = slug.slice(prefix.length);
+    }
+    slug = slug.replace(/[^A-Za-z0-9А-Яа-яЁё._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
+    if (slug.length > 40) {
+      slug = slug.slice(0, 40).replace(/^[._-]+|[._-]+$/g, "");
+    }
+    if (!slug || ["default", "base", "базовые", ".", ".."].includes(slug.toLowerCase())) {
+      return `snake_${agentKind}_....pt`;
+    }
+    return `snake_${agentKind}_${slug}.pt`;
   }
 
   toggleWeightPopover(forceState = null) {
@@ -1438,6 +1505,9 @@ class SnakeLabApp {
       this.disarmWeightDeleteConfirm();
     }
     this.syncWeightFileControl();
+    if (nextOpen && this.state) {
+      this.refreshState({ forceDetails: false, forceNetwork: false, forceWeights: true });
+    }
   }
 
   closeWeightPopover() {
@@ -1466,6 +1536,10 @@ class SnakeLabApp {
   }
 
   startWeightClone(filename) {
+    if (this.weightCloningDraft?.sourceFile === filename) {
+      this.cancelWeightClone();
+      return;
+    }
     this.disarmWeightDeleteConfirm();
     this.weightRenamingFile = null;
     this.weightRenderedRenameFile = null;
@@ -1500,9 +1574,13 @@ class SnakeLabApp {
       window.clearTimeout(this.weightDeleteConfirmTimer);
       this.weightDeleteConfirmTimer = null;
     }
+    this.weightCloningDraft = null;
+    this.weightRenderedCloneSource = null;
+    this.weightRenamingFile = null;
+    this.weightRenderedRenameFile = null;
     this.weightDeleteConfirmFile = filename;
     this.syncWeightFileControl();
-    this.weightDeleteConfirmTimer = window.setTimeout(() => this.disarmWeightDeleteConfirm(), 3500);
+    this.weightDeleteConfirmTimer = window.setTimeout(() => this.disarmWeightDeleteConfirm(), 4500);
   }
 
   disarmWeightDeleteConfirm() {
@@ -1597,7 +1675,9 @@ class SnakeLabApp {
         file.label,
         Boolean(file.is_default),
         Boolean(file.multiboard),
-        Number(file.episodes || 0),
+        String(file.name ?? "") === activeName
+          ? Math.max(0, Number(this.state?.stats?.episode ?? file.episodes ?? 0))
+          : Math.max(0, Number(file.episodes || 0)),
       ]),
     });
     if (signature === this.lastWeightListSignature) return;
@@ -1613,14 +1693,26 @@ class SnakeLabApp {
       const isEditing = this.weightRenamingFile === name && !isDefault;
       const isCloningHere = cloningSource === name;
       const isConfirmDel = this.weightDeleteConfirmFile === name && !isDefault;
-      const episodes = Number(file.episodes || 0);
+      const episodes = isActive
+        ? Math.max(0, Number(this.state?.stats?.episode ?? file.episodes ?? 0))
+        : Math.max(0, Number(file.episodes || 0));
 
       if (isEditing) {
         return `
           <form class="weight-rename-form" data-weight-file="${escapeText(name)}">
-            <input class="weight-rename-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(label)}" />
-            <button type="submit" class="weight-btn-good" title="Сохранить">OK</button>
-            <button type="button" class="weight-icon-btn" data-weight-action="cancel-rename" title="Отмена">✕</button>
+            <div class="weight-row-main">
+              <div class="weight-row-top">
+                <span class="weight-row-check${isActive ? "" : " is-off"}">✓</span>
+                <input class="weight-rename-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(label)}" />
+              </div>
+              <div class="weight-row-sub">
+                <span class="weight-preview-filename is-ok">${escapeText(this.formatWeightFilenamePreview(label))}</span>
+              </div>
+            </div>
+            <div class="weight-row-actions">
+              <button type="submit" class="weight-icon-btn is-confirm-edit" aria-label="Сохранить">✓</button>
+              <button type="button" class="weight-icon-btn" data-weight-action="cancel-rename" aria-label="Отмена">↩</button>
+            </div>
           </form>
         `;
       }
@@ -1634,16 +1726,39 @@ class SnakeLabApp {
           ? `<button type="button" class="weight-row-mb-switch${isMb ? " is-on" : ""}" data-weight-action="toggle-mb" role="switch" aria-checked="${isMb ? "true" : "false"}" title="${mbTitle}"><span class="weight-mini-slider" aria-hidden="true"></span><span>${isMb ? "Мульти" : "1 карта"}</span></button>`
           : `<span class="weight-row-badge${isMb ? " is-mb" : ""}">${isMb ? "Мульти" : "1 карта"}</span>`)
         : "";
-      const epMeta = episodes > 0 ? `<span class="weight-row-ep">${episodes} эп.</span>` : "";
-      const renameControl = isDefault
-        ? `<span class="weight-lock-icon" title="Базовый файл нельзя переименовать или удалить">🔒</span>`
-        : `<button type="button" class="weight-icon-btn" data-weight-action="rename" title="Переименовать">✎</button>`;
-      const deleteControl = isDefault
-        ? ""
-        : `<button type="button" class="weight-icon-btn is-delete${isConfirmDel ? " is-confirm" : ""}" data-weight-action="delete" title="Удалить файл весов">${isConfirmDel ? "Удалить?" : "✕"}</button>`;
+      const epText = this.formatWeightEpisodeCount(episodes);
+      const subHtml = isConfirmDel
+        ? `<span class="weight-row-episodes is-delete-text">Удалить файл?</span><span class="weight-row-ep-muted">· ${escapeText(epText)}</span>`
+        : `<span class="weight-row-episodes${episodes > 0 ? "" : " is-zero"}">${escapeText(epText)}</span>`;
+      const actionsHtml = isCloningHere
+        ? (isDefault
+          ? `
+            <button type="button" class="weight-icon-btn is-cloning-toggle" data-weight-action="clone" aria-label="Отменить копирование" aria-pressed="true">⧉</button>
+            <span class="weight-lock-icon" title="Базовый файл нельзя переименовать или удалить" aria-label="Базовый файл защищён">🔒</span>
+          `
+          : `
+            <button type="button" class="weight-icon-btn" data-weight-action="rename" aria-label="Переименовать" disabled>✎</button>
+            <button type="button" class="weight-icon-btn is-cloning-toggle" data-weight-action="clone" aria-label="Отменить копирование" aria-pressed="true">⧉</button>
+            <button type="button" class="weight-icon-btn is-delete" data-weight-action="delete" aria-label="Удалить файл весов" disabled>✕</button>
+          `)
+        : (isConfirmDel
+          ? `
+            <button type="button" class="weight-icon-btn is-delete is-confirm" data-weight-action="delete" aria-label="Подтвердить удаление">✓</button>
+            <button type="button" class="weight-icon-btn" data-weight-action="cancel-delete" aria-label="Отмена">↩</button>
+          `
+          : (isDefault
+            ? `
+              <button type="button" class="weight-icon-btn" data-weight-action="clone" aria-label="Создать копию">⧉</button>
+              <span class="weight-lock-icon" title="Базовый файл нельзя переименовать или удалить" aria-label="Базовый файл защищён">🔒</span>
+            `
+            : `
+              <button type="button" class="weight-icon-btn" data-weight-action="rename" aria-label="Переименовать">✎</button>
+              <button type="button" class="weight-icon-btn" data-weight-action="clone" aria-label="Создать копию">⧉</button>
+              <button type="button" class="weight-icon-btn is-delete" data-weight-action="delete" aria-label="Удалить файл весов">✕</button>
+            `));
 
       const rowHtml = `
-        <div class="weight-row${isActive ? " is-active" : ""}" data-weight-file="${escapeText(name)}">
+        <div class="weight-row${isActive ? " is-active" : ""}${isConfirmDel ? " is-delete-confirm" : ""}${isCloningHere ? " is-clone-source" : ""}" data-weight-file="${escapeText(name)}">
           <div class="weight-row-main">
             <div class="weight-row-top">
               <span class="weight-row-check${isActive ? "" : " is-off"}">✓</span>
@@ -1651,24 +1766,30 @@ class SnakeLabApp {
               ${mbBadge}
             </div>
             <div class="weight-row-sub">
-              <span class="weight-row-filename">${escapeText(name)}</span>
-              ${epMeta}
+              ${subHtml}
             </div>
           </div>
           <div class="weight-row-actions">
-            ${renameControl}
-            <button type="button" class="weight-icon-btn" data-weight-action="clone" title="Создать копию">⧉</button>
-            ${deleteControl}
+            ${actionsHtml}
           </div>
         </div>
       `;
       if (!isCloningHere) return rowHtml;
       return `${rowHtml}
         <form class="weight-rename-form weight-clone-form" data-clone-source="${escapeText(name)}">
-          <span class="weight-clone-prefix" title="Копия ${escapeText(label)}">⧉</span>
-          <input class="weight-rename-input weight-clone-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(this.weightCloningDraft.defaultName)}" placeholder="Имя копии" />
-          <button type="submit" class="weight-btn-good" title="Создать копию">OK</button>
-          <button type="button" class="weight-icon-btn" data-weight-action="cancel-clone" title="Отмена">✕</button>
+          <div class="weight-row-main">
+            <div class="weight-row-top">
+              <span class="weight-clone-prefix">⧉</span>
+              <input class="weight-rename-input weight-clone-input" type="text" maxlength="40" autocomplete="off" value="${escapeText(this.weightCloningDraft.defaultName)}" placeholder="Имя копии" />
+            </div>
+            <div class="weight-row-sub">
+              <span class="weight-preview-filename is-info">${escapeText(this.formatWeightFilenamePreview(this.weightCloningDraft.defaultName))}</span>
+            </div>
+          </div>
+          <div class="weight-row-actions">
+            <button type="submit" class="weight-icon-btn is-confirm-clone" aria-label="Создать копию">✓</button>
+            <button type="button" class="weight-icon-btn" data-weight-action="cancel-clone" aria-label="Отмена">↩</button>
+          </div>
         </form>
       `;
     }).join("");
@@ -2182,7 +2303,8 @@ class SnakeLabApp {
     const budget = Math.max(1, Number(this.state.stats?.hunger_budget ?? 1));
     const ratio = clamp(Number(this.state.stats?.hunger_ratio ?? steps / budget), 0, 1);
     const percentValue = Math.round(ratio * 100);
-    const toneClass = ratio >= 0.9 ? "is-danger" : ratio >= 0.65 ? "is-warn" : "";
+    // Синхронизировано с сигналами hunger_high (>= 0.65) и hunger_critical (>= 0.85)
+    const toneClass = ratio >= 0.85 ? "is-danger" : ratio >= 0.65 ? "is-warn" : "";
     const text = `${Math.round(steps)}/${Math.round(budget)}`;
     const title = `Шагов без яблока: ${Math.round(steps)} из ${Math.round(budget)}`;
 

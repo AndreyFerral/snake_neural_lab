@@ -80,6 +80,7 @@ from backend_config import (
     PPO_CNN_STRIDE1,
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
+    PPO_EXTRA_SIGNAL_LABELS,
     PPO_GRU_DIM,
     PPO_HIDDEN_LAYER_1,
     PPO_HIDDEN_LAYER_2,
@@ -99,6 +100,7 @@ from backend_config import (
     coerce_speed_preset,
     get_speed_preset,
     hunger_budget_for,
+    ppo_signal_schema_digest,
 )
 
 from dqn_agent import (
@@ -154,14 +156,31 @@ def safe_hunger_budget_for(score: int, board_size: int) -> float:
 # =========================================================================
 GLOBAL_SIGNAL_COUNT = len(GLOBAL_SIGNAL_LABELS)
 PPO_SIGNAL_COUNT = len(PPO_SIGNAL_LABELS)
+PPO_SIGNAL_SCHEMA_SUFFIX = (
+    ""
+    if tuple(PPO_SIGNAL_LABELS) == (GLOBAL_SIGNAL_LABELS + PPO_EXTRA_SIGNAL_LABELS)
+    else f"_{ppo_signal_schema_digest(PPO_SIGNAL_LABELS)}"
+)
 ALL_SIGNAL_SHORT_LABELS: dict[str, str] = {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT_LABELS}
-# Подпись меняется автоматически при изменении количества сигналов или размеров слоёв
+# Подпись меняется автоматически при изменении числа/состава сигналов или размеров слоёв
 ARCH_SIGNATURE = f"sig_{GLOBAL_SIGNAL_COUNT}_{HIDDEN_LAYER_1}_{HIDDEN_LAYER_2}"
 PPO_ARCH_SIGNATURE = (
     f"ppo_v2_gru{PPO_GRU_DIM}_s{PPO_CNN_STRIDE1}_rb{PPO_CNN_RESBLOCKS}_"
     f"c{PPO_CONV1_CHANNELS}_{PPO_CONV2_CHANNELS}_f{PPO_MAP_FEAT_SIZE}_"
-    f"map{PPO_MAP_CHANNELS}x{PPO_MAP_SIZE}_sig{PPO_SIGNAL_COUNT}"
+    f"map{PPO_MAP_CHANNELS}x{PPO_MAP_SIZE}_sig{PPO_SIGNAL_COUNT}{PPO_SIGNAL_SCHEMA_SUFFIX}"
 )
+
+
+def is_checkpoint_payload_compatible(payload: Any, agent_kind: str) -> bool:
+    """Проверяет совместимость чекпоинта по arch_signature и набору PPO-сигналов."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("arch_signature") != arch_signature_for_agent(agent_kind):
+        return False
+    if agent_kind == "ppo" and isinstance(payload.get("signal_labels"), (list, tuple)):
+        if tuple(str(name) for name in payload["signal_labels"]) != tuple(PPO_SIGNAL_LABELS):
+            return False
+    return True
 
 
 def arch_signature_for_agent(agent_kind: str) -> str:
@@ -347,7 +366,7 @@ class SnakeWebBackend:
         self._next_save_at = 0.0
         self._frame_cache: dict[str, Any] | None = None
         self._last_frame_payload: dict[str, Any] | None = None
-        self._snapshot_cache: dict[tuple[bool, bool], dict[str, Any]] = {}
+        self._snapshot_cache: dict[tuple[bool, bool, bool], dict[str, Any]] = {}
         self._network_payload_cache: dict[str, Any] | None = None
         self.frame_id = 0
         self._smart_models_cache: list[dict[str, Any]] = []
@@ -502,6 +521,15 @@ class SnakeWebBackend:
             self._weights_list_cache.clear()
         else:
             self._weights_list_cache.pop(agent_kind, None)
+
+    def _weights_header_payload(self) -> dict[str, Any]:
+        target_kind = self.agent_kind
+        active_name = self._checkpoint_path(target_kind).name
+        return {
+            "active": active_name,
+            "label": weight_display_label(target_kind, active_name),
+            "is_default": active_name == default_checkpoint_name(target_kind),
+        }
 
     def _weights_payload(self) -> dict[str, Any]:
         target_kind = self.agent_kind
@@ -661,9 +689,7 @@ class SnakeWebBackend:
         if not target_path.exists():
             return False
         payload = torch.load(target_path, map_location="cpu")
-        if not isinstance(payload, dict):
-            return False
-        if payload.get("arch_signature") != arch_signature_for_agent(target_kind):
+        if not is_checkpoint_payload_compatible(payload, target_kind):
             return False
         agent.import_checkpoint(payload)
         return True
@@ -981,11 +1007,14 @@ class SnakeWebBackend:
         if not isinstance(self.agent, PPOAgent):
             return
         state = self.game.get_ppo_signals()
+        risk_state = self.game.get_extra_signals()
         ego_map = self.game.get_egocentric_map()
         h_ratio = float(self.game.steps_without_food) / max(
             1.0, float(safe_hunger_budget_for(self.game.score, self.game.board_size))
         )
-        act, probs, _, greedy = self.agent.select_showcase_action(state, ego_map=ego_map, hunger_ratio=h_ratio)
+        act, probs, _, greedy = self.agent.select_showcase_action(
+            state, ego_map=ego_map, hunger_ratio=h_ratio, risk_sig=risk_state
+        )
 
         pre_step_snapshot = self._build_recent_step_snapshot(
             absolute_direction=relative_to_absolute(self.game.direction, act),
@@ -994,10 +1023,10 @@ class SnakeWebBackend:
             greedy_action=greedy,
             action_scores=probs,
         )
-        pre_step_risks = evaluate_pre_step_risks(self.game, state, act)
-        is_endgame = float(state[ENDGAME_IDX]) > 0.5
-        is_pocket_split = float(state[POCKET_SPLIT_START_IDX + act]) > 0.5
-        is_pocket_merge = float(state[POCKET_MERGE_START_IDX + act]) > 0.5
+        pre_step_risks = evaluate_pre_step_risks(self.game, risk_state, act)
+        is_endgame = float(risk_state[ENDGAME_IDX]) > 0.5
+        is_pocket_split = float(risk_state[POCKET_SPLIT_START_IDX + act]) > 0.5
+        is_pocket_merge = float(risk_state[POCKET_MERGE_START_IDX + act]) > 0.5
 
         abs_dir = relative_to_absolute(self.game.direction, act)
         _, reward, done, info = self.game.step(abs_dir, return_obs=False)
@@ -1274,11 +1303,12 @@ class SnakeWebBackend:
             action_scores=q_values,
         )
 
-        pre_step_risks = evaluate_pre_step_risks(self.game, state, visible_action)
+        risk_state = self.game.get_extra_signals() if self.agent_kind == "ppo" else state
+        pre_step_risks = evaluate_pre_step_risks(self.game, risk_state, visible_action)
         is_transition_to_tail_loss = pre_step_risks[0]
-        is_endgame = float(state[ENDGAME_IDX]) > 0.5
-        is_pocket_split = float(state[POCKET_SPLIT_START_IDX + visible_action]) > 0.5
-        is_pocket_merge = float(state[POCKET_MERGE_START_IDX + visible_action]) > 0.5
+        is_endgame = float(risk_state[ENDGAME_IDX]) > 0.5
+        is_pocket_split = float(risk_state[POCKET_SPLIT_START_IDX + visible_action]) > 0.5
+        is_pocket_merge = float(risk_state[POCKET_MERGE_START_IDX + visible_action]) > 0.5
 
         _, reward, done, info = self.game.step(absolute_direction, return_obs=False)
         reason = str(info["reason"])
@@ -2091,10 +2121,9 @@ class SnakeWebBackend:
 
         try:
             payload = torch.load(checkpoint_path, map_location="cpu")
-            
-            # Проверяем совместимость архитектуры по сигнатуре
-            stored_signature = payload.get("arch_signature")
-            if stored_signature != arch_signature_for_agent(self.agent_kind):
+
+            # Проверяем совместимость архитектуры по сигнатуре и составу PPO-сигналов
+            if not is_checkpoint_payload_compatible(payload, self.agent_kind):
                 # Архитектура изменилась, игнорируем старые веса
                 return False
 
@@ -2838,12 +2867,25 @@ class SnakeWebBackend:
             if acquired_agent_lock:
                 self.agent_lock.release()
 
-    def _cached_state_snapshot(self, include_network: bool, include_details: bool) -> dict[str, Any] | None:
-        cached = self._snapshot_cache.get((include_network, include_details))
+    def _cached_state_snapshot(
+        self,
+        include_network: bool,
+        include_details: bool,
+        include_weights: bool = True,
+    ) -> dict[str, Any] | None:
+        cached = self._snapshot_cache.get((include_network, include_details, include_weights))
+        if cached is None and not include_weights:
+            cached = self._snapshot_cache.get((include_network, include_details, True))
         if cached is None and not include_network:
-            cached = self._snapshot_cache.get((False, True))
+            cached = self._snapshot_cache.get((False, True, include_weights)) or (
+                self._snapshot_cache.get((False, True, True)) if not include_weights else None
+            )
         if cached is None:
-            cached = self._snapshot_cache.get((True, True)) or self._snapshot_cache.get((True, False))
+            w_keys = (include_weights, True) if not include_weights else (True,)
+            for w_flag in w_keys:
+                cached = self._snapshot_cache.get((True, True, w_flag)) or self._snapshot_cache.get((True, False, w_flag))
+                if cached is not None:
+                    break
         if cached is None:
             return None
         payload = dict(cached)
@@ -2855,6 +2897,8 @@ class SnakeWebBackend:
                 "observation", "global_signals", "last_death_snapshot", "decision_stats", "history",
             ):
                 payload.pop(key, None)
+        if not include_weights and isinstance(payload.get("weights"), dict) and "files" in payload["weights"]:
+            payload["weights"] = {k: v for k, v in payload["weights"].items() if k != "files"}
         payload["backend_busy"] = True
         return payload
 
@@ -2961,7 +3005,7 @@ class SnakeWebBackend:
             "visual_speed": self._visual_speed(),
             "ppo_multiboard": self.ppo_multiboard,
             "ppo_multiboard_summary": self._ppo_multiboard_summary(),
-            "weights": self._weights_payload(),
+            "weights": self._weights_header_payload(),
             "last_action": self.last_action,
             "last_action_random": self.last_action_random,
             "last_greedy_action": self.last_greedy_action,
@@ -3065,12 +3109,18 @@ class SnakeWebBackend:
             "stats": self._stats_payload(),
         }
 
-    def state_snapshot(self, *, include_network: bool = True, include_details: bool = True) -> dict[str, Any]:
+    def state_snapshot(
+        self,
+        *,
+        include_network: bool = True,
+        include_details: bool = True,
+        include_weights: bool = True,
+    ) -> dict[str, Any]:
         started_at = time.perf_counter()
         cache_used = False
         acquired = self.lock.acquire(timeout=0.025 if self.running else -1)
         if not acquired:
-            cached = self._cached_state_snapshot(include_network, include_details)
+            cached = self._cached_state_snapshot(include_network, include_details, include_weights)
             if cached is not None:
                 cache_used = True
                 elapsed_ms = (time.perf_counter() - started_at) * 1000.0
@@ -3088,7 +3138,7 @@ class SnakeWebBackend:
         snapshot_frame_id = -1
         try:
             # Under lock, check if we already have this snapshot cached for the current frame
-            cached = self._snapshot_cache.get((include_network, include_details))
+            cached = self._snapshot_cache.get((include_network, include_details, include_weights))
             if cached is not None:
                 cache_used = True
                 elapsed_ms = (time.perf_counter() - started_at) * 1000.0
@@ -3150,7 +3200,7 @@ class SnakeWebBackend:
                 "persistence_enabled": self.persistence_enabled,
                 "ppo_multiboard": self.ppo_multiboard,
                 "ppo_multiboard_summary": self._ppo_multiboard_summary(),
-                "weights": self._weights_payload(),
+                "weights": self._weights_payload() if include_weights else self._weights_header_payload(),
                 "game": {
                     "size": self.game.board_size,
                     "score": self.game.score,
@@ -3190,7 +3240,7 @@ class SnakeWebBackend:
                     "history": [item.to_dict() for item in self.history],
                 })
             if deferred_ppo_network is None:
-                self._snapshot_cache[(include_network, include_details)] = payload
+                self._snapshot_cache[(include_network, include_details, include_weights)] = payload
         finally:
             if acquired:
                 self.lock.release()
@@ -3198,7 +3248,7 @@ class SnakeWebBackend:
         if deferred_ppo_network is not None:
             payload["network"] = self._build_ppo_network_payload(*deferred_ppo_network)
             if self.frame_id == snapshot_frame_id:
-                self._snapshot_cache[(include_network, include_details)] = payload
+                self._snapshot_cache[(include_network, include_details, include_weights)] = payload
 
         elapsed_ms = (time.perf_counter() - started_at) * 1000.0
         if elapsed_ms >= SLOW_API_MS:
@@ -3543,8 +3593,16 @@ class SnakeWebBackend:
             "reset_agent", "eval_greedy",
             "restart_server", "shutdown_server",
         }
+        weight_detail_commands = {
+            "set_agent_kind", "set_mode", "set_ppo_multiboard",
+            "set_weight_file", "create_weight_file", "rename_weight_file", "delete_weight_file",
+            "reset_agent",
+        }
         if command in light_state_commands:
-            return self.frame_snapshot()
+            snap = dict(self.frame_snapshot())
+            if command in weight_detail_commands:
+                snap["weights"] = self._weights_payload()
+            return snap
         return self.state_snapshot(include_network=False, include_details=False)
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:

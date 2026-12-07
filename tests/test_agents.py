@@ -14,13 +14,16 @@ from backend_config import (
     APPLE_REWARD,
     APPLE_STEP_START_IDX,
     DANGER_START_IDX,
+    GLOBAL_SIGNAL_LABELS,
     HUNGER_CRITICAL_IDX,
+    PPO_LEGACY_SIGNAL_LABELS,
     PPO_MAP_CHANNELS,
     PPO_MAP_SIZE,
     PPO_SIGNAL_LABELS,
     PPO_VICTORY_EXTRA_BONUS,
     TAIL_BLOCKED_START_IDX,
     TAIL_LOSS_PENALTY,
+    build_ppo_signal_labels,
 )
 from dqn_agent import (
     DQNAgent,
@@ -735,6 +738,76 @@ class TestAgents(unittest.TestCase):
         restored_explicit = PPOAgent(device=torch.device("cpu"), polish_start_updates=10)
         restored_explicit.import_checkpoint(explicit_ckpt)
         self.assertTrue(restored_explicit.polish_mode)
+
+    def test_ppo_custom_signal_schema_decoupled_from_dqn(self) -> None:
+        import tempfile
+        from tests.eval_ppo import evaluate_ppo, load_ppo_checkpoint
+
+        self.assertEqual(len(GLOBAL_SIGNAL_LABELS), 34)
+        self.assertIn("board_split", GLOBAL_SIGNAL_LABELS)
+        self.assertEqual(len(PPO_SIGNAL_LABELS), 48)
+        self.assertIn("tail_comp_ratio_forward", PPO_SIGNAL_LABELS)
+        self.assertNotIn("board_split", PPO_SIGNAL_LABELS)
+
+        custom_labels = build_ppo_signal_labels(
+            base_labels=PPO_LEGACY_SIGNAL_LABELS,
+            replace={
+                "food_ahead": ("food_fwd_proj", "food_right_proj"),
+                "food_left": (),
+                "food_right": (),
+                "food_behind": (),
+                "tail_ahead": ("tail_fwd_proj", "tail_right_proj"),
+                "tail_left": (),
+                "tail_right": (),
+                "tail_behind": (),
+                "pocket_split_forward": ("tail_comp_ratio_forward",),
+                "pocket_split_left": ("tail_comp_ratio_left",),
+                "pocket_split_right": ("tail_comp_ratio_right",),
+            },
+            remove=("endgame", "hunger_high", "hunger_critical", "board_split"),
+            add=("hunger_slack", "tail_bfs_near"),
+        )
+        self.assertNotIn("endgame", custom_labels)
+        self.assertIn("tail_comp_ratio_forward", custom_labels)
+
+        agent = PPOAgent(
+            signal_labels=custom_labels,
+            device=torch.device("cpu"),
+            num_envs=3,
+            rollout_steps=8,
+            chunk_len=4,
+            minibatch_chunks=2,
+            epochs=2,
+        )
+        self.assertEqual(agent.global_signal_count, len(custom_labels))
+        self.assertIsNotNone(agent.feature_ids_array)
+
+        env = SnakeEnv(board_size=10)
+        env.reset(return_obs=False)
+        dqn_obs = env.get_extra_signals()
+        ppo_obs0 = env.get_ppo_signals(signal_labels=custom_labels)
+        self.assertEqual(dqn_obs.shape, (len(GLOBAL_SIGNAL_LABELS),))
+        self.assertEqual(ppo_obs0.shape, (len(custom_labels),))
+        self.assertTrue(agent._is_episode_start_sig(ppo_obs0))
+
+        env.step(env.direction, return_obs=False)
+        ppo_obs1 = env.get_ppo_signals(signal_labels=custom_labels)
+        self.assertFalse(agent._is_episode_start_sig(ppo_obs1))
+
+        runner = ParallelPPORunner(3, 10, env_factory=SnakeEnv, replay_env_count=1, gru_dim=agent.gru_dim)
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertGreaterEqual(agent.total_updates, 1)
+        self.assertTrue(np.isfinite(agent.last_loss))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ckpt_path = Path(tmp_dir) / "custom_ppo.pt"
+            torch.save(agent.export_checkpoint(), ckpt_path)
+            loaded = load_ppo_checkpoint(ckpt_path)
+            self.assertEqual(loaded.signal_labels, custom_labels)
+            self.assertEqual(loaded.global_signal_count, len(custom_labels))
+            rep = evaluate_ppo(loaded, episodes=2, board_size=10, seed=2026, max_steps_cap=30)
+            self.assertEqual(rep["signal_count"], len(custom_labels))
 
 
 if __name__ == "__main__":

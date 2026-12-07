@@ -221,7 +221,14 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
                 query = parse_qs(parsed.query)
                 include_network = query.get("network", ["0"])[0] != "0"
                 include_details = query.get("details", ["0"])[0] != "0"
-                self._send_json(self.backend.state_snapshot(include_network=include_network, include_details=include_details))
+                include_weights = query.get("weights", ["1"])[0] != "0"
+                self._send_json(
+                    self.backend.state_snapshot(
+                        include_network=include_network,
+                        include_details=include_details,
+                        include_weights=include_weights,
+                    )
+                )
                 return
             
             if parsed.path == "/api/debug_log":

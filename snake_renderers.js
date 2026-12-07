@@ -309,6 +309,36 @@ const SnakeRenderers = {
     prev_act_forward: "Предыдущий шаг был прямо",
     prev_act_left: "Предыдущий шаг был влево",
     prev_act_right: "Предыдущий шаг был вправо",
+    food_bfs_dist_norm: "Нормированное BFS-расстояние до яблока по свободным клеткам",
+    tail_bfs_dist_norm: "Нормированное BFS-расстояние до хвоста по свободным клеткам",
+    tail_comp_ratio_forward: "Доля свободной площади в компоненте с хвостом после хода прямо",
+    tail_comp_ratio_left: "Доля свободной площади в компоненте с хвостом после хода влево",
+    tail_comp_ratio_right: "Доля свободной площади в компоненте с хвостом после хода вправо",
+    largest_comp_ratio_forward: "Доля крупнейшего свободного кармана после хода прямо",
+    largest_comp_ratio_left: "Доля крупнейшего свободного кармана после хода влево",
+    largest_comp_ratio_right: "Доля крупнейшего свободного кармана после хода вправо",
+    tail_food_same_comp_forward: "Еда и хвост в одном кармане после хода прямо",
+    tail_food_same_comp_left: "Еда и хвост в одном кармане после хода влево",
+    tail_food_same_comp_right: "Еда и хвост в одном кармане после хода вправо",
+    tail_close_score_forward: "Непрерывная близость к следу хвоста после хода прямо",
+    tail_close_score_left: "Непрерывная близость к следу хвоста после хода влево",
+    tail_close_score_right: "Непрерывная близость к следу хвоста после хода вправо",
+    food_fwd_proj: "Единичная проекция курса на яблоко (вперёд/назад, [-1, 1])",
+    food_right_proj: "Единичная боковая проекция на яблоко (вправо/влево, [-1, 1])",
+    tail_fwd_proj: "Единичная проекция курса на хвост (вперёд/назад, [-1, 1])",
+    tail_right_proj: "Единичная боковая проекция на хвост (вправо/влево, [-1, 1])",
+    food_bfs_near: "Нелинейная близость до яблока по BFS: 1 / (1 + d)",
+    tail_bfs_near: "Нелинейная близость до хвоста по BFS: 1 / (1 + d)",
+    hunger_slack: "Отношение BFS-пути до яблока к остатку лимита голода",
+    hunger_slack_endgame: "Гладкое отношение голода к пути в плотном эндгейме (по fill_ratio)",
+    hunger_slack_urgent: "Превышение сжатия запаса голода над спокойным порогом (0 при запасе > 3x)",
+    hunger_ramp: "Линейный рост угрозы голода от 55% до 100% лимита (без скачка)",
+    tail_parity_imbal_forward: "Перекос шахматной чётности в хвост-кармане после хода прямо",
+    tail_parity_imbal_left: "Перекос шахматной чётности в хвост-кармане после хода влево",
+    tail_parity_imbal_right: "Перекос шахматной чётности в хвост-кармане после хода вправо",
+    board_odd: "Нечётный размер карты (15×15, 25×25; нет замкнутого гамильтонова цикла)",
+    food_same_parity: "Голова и яблоко на клетках одного шахматного цвета",
+    tail_same_parity: "Голова и хвост на клетках одного шахматного цвета",
     sm_food_east: "Zmey-smart: еда правее головы (x)",
     sm_food_west: "Zmey-smart: еда левее головы (x)",
     sm_food_south: "Zmey-smart: еда ниже головы (y)",
@@ -572,6 +602,7 @@ const SnakeRenderers = {
         title: "Еда",
         rows: [
           ["food_ahead", "food_left", "food_right", "food_behind"],
+          ["food_fwd_proj", "food_right_proj", "food_bfs_near", "food_same_parity"],
           ["apple_step_forward", "apple_step_left", "apple_step_right", "food_reachable"]
         ]
       },
@@ -579,7 +610,10 @@ const SnakeRenderers = {
         title: "Состояние",
         rows: [
           ["endgame", "hunger_high", "hunger_critical", "board_split"],
-          ["fill_ratio", "food_dist_norm", "tail_dist_norm", "hunger_ratio"],
+          ["fill_ratio", "food_dist_norm", "tail_dist_norm"],
+          ["hunger_ratio", "food_bfs_dist_norm", "tail_bfs_dist_norm"],
+          ["hunger_slack", "hunger_slack_urgent", "hunger_slack_endgame"],
+          ["hunger_ramp", "board_odd"],
           ["prev_act_forward", "prev_act_left", "prev_act_right"]
         ]
       },
@@ -587,7 +621,9 @@ const SnakeRenderers = {
         title: "Хвост",
         rows: [
           ["tail_ahead", "tail_left", "tail_right", "tail_behind"],
-          ["tail_close_forward", "tail_close_left", "tail_close_right"]
+          ["tail_fwd_proj", "tail_right_proj", "tail_bfs_near", "tail_same_parity"],
+          ["tail_close_forward", "tail_close_left", "tail_close_right"],
+          ["tail_close_score_forward", "tail_close_score_left", "tail_close_score_right"]
         ]
       },
       {
@@ -598,7 +634,11 @@ const SnakeRenderers = {
           ["partition_forward", "partition_left", "partition_right"],
           ["pocket_split_forward", "pocket_split_left", "pocket_split_right"],
           ["pocket_merge_forward", "pocket_merge_left", "pocket_merge_right"],
-          ["area_ratio_forward", "area_ratio_left", "area_ratio_right"]
+          ["area_ratio_forward", "area_ratio_left", "area_ratio_right"],
+          ["tail_comp_ratio_forward", "tail_comp_ratio_left", "tail_comp_ratio_right"],
+          ["largest_comp_ratio_forward", "largest_comp_ratio_left", "largest_comp_ratio_right"],
+          ["tail_food_same_comp_forward", "tail_food_same_comp_left", "tail_food_same_comp_right"],
+          ["tail_parity_imbal_forward", "tail_parity_imbal_left", "tail_parity_imbal_right"]
         ]
       },
       {
@@ -763,10 +803,20 @@ const SnakeRenderers = {
                 ? "rgba(255, 179, 71, 0.25)"
                 : value > 0.05
                   ? "rgba(92, 214, 173, 0.20)"
-                  : "rgba(255,255,255,0.065)";
+                  : value < -0.66
+                    ? "rgba(255, 125, 102, 0.24)"
+                    : value < -0.05
+                      ? "rgba(155, 138, 255, 0.20)"
+                      : "rgba(255,255,255,0.065)";
             ctx.fill();
             ctx.lineWidth = isHovered ? 1.6 : 1;
-            ctx.strokeStyle = isHovered ? "#ffffff" : value > 0.66 ? "rgba(255, 179, 71, 0.45)" : "rgba(255,255,255,0.08)";
+            ctx.strokeStyle = isHovered
+              ? "#ffffff"
+              : value > 0.66
+                ? "rgba(255, 179, 71, 0.45)"
+                : value < -0.66
+                  ? "rgba(255, 125, 102, 0.45)"
+                  : "rgba(255,255,255,0.08)";
             ctx.stroke();
 
             const displayValue = Math.abs(value - Math.round(value)) < 0.005 ? String(Math.round(value)) : value.toFixed(2);
@@ -775,7 +825,15 @@ const SnakeRenderers = {
             ctx.font = "700 10.5px Aptos, Trebuchet MS, sans-serif";
             const valueWidth = ctx.measureText(displayValue).width;
             ctx.textAlign = "right";
-            ctx.fillStyle = value > 0.66 ? "#ffd185" : value > 0.05 ? "#7fe4c1" : "#9db3be";
+            ctx.fillStyle = value > 0.66
+              ? "#ffd185"
+              : value > 0.05
+                ? "#7fe4c1"
+                : value < -0.66
+                  ? "#ff9e8a"
+                  : value < -0.05
+                    ? "#b7b2ff"
+                    : "#9db3be";
             ctx.fillText(displayValue, x + pillWidth - 5.5, y + pillHeight / 2 + 0.5);
 
             ctx.font = "600 10.5px Aptos, Trebuchet MS, sans-serif";

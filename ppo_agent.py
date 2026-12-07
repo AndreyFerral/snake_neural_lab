@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import os
 import random
 import threading
 import time
-from typing import Any, Callable, Deque
+from typing import Any, Callable, Deque, Sequence
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.distributions import Categorical
+
+if getattr(torch.version, "hip", None):
+    os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "0")
 
 from backend_config import (
     DANGER_START_IDX,
@@ -29,6 +33,7 @@ from backend_config import (
     PPO_CONV1_CHANNELS,
     PPO_CONV2_CHANNELS,
     PPO_CRITICAL_HUNGER_PENALTY,
+    PPO_FEATURE_ID_BY_NAME,
     PPO_FOOD_STEP_AWAY_PENALTY,
     PPO_FOOD_STEP_CLOSER_BONUS,
     PPO_GRU_DIM,
@@ -40,17 +45,25 @@ from backend_config import (
     PPO_SIGNAL_LABELS,
     PPO_VICTORY_EXTRA_BONUS,
     TAIL_BLOCKED_START_IDX,
+    TAIL_CLOSE_START_IDX,
     TAIL_LOSS_PENALTY,
     hunger_budget_for,
+    ppo_feature_indices,
 )
 from dqn_agent import (
     apply_step_risk_shaping,
-    evaluate_pre_step_risks,
     load_matching_state,
     move_optimizer_state,
 )
 from networks import PPORecurrentResNet
-from snake_bfs_numba import NUMBA_AVAILABLE, compute_batch_ppo_v2_obs_numba
+from snake_bfs_numba import (
+    NUMBA_AVAILABLE,
+    compute_batch_ppo_spec_rhgrid_numba,
+    compute_batch_ppo_spec_rhgrid_parallel_numba,
+    compute_batch_ppo_spec_with_tdist_numba,
+    compute_batch_ppo_spec_with_tdist_parallel_numba,
+    numba_get_num_threads,
+)
 from snake_env import SnakeEnv, relative_to_absolute
 
 PPO_NUM_ENVS = 32
@@ -112,12 +125,76 @@ PPO_HUNGRY_ESCALATE_TIERS: tuple[tuple[float, float, float], ...] = (
 )
 
 
-def valid_action_mask_from_signals(signals: torch.Tensor) -> torch.Tensor:
+def _resolve_triplet_indices(
+    label_to_idx: dict[str, int],
+    names: tuple[str, str, str],
+) -> tuple[int, int, int] | None:
+    if all(name in label_to_idx for name in names):
+        return (label_to_idx[names[0]], label_to_idx[names[1]], label_to_idx[names[2]])
+    return None
+
+
+def _gather_triplet_torch(tensor: torch.Tensor, idx: tuple[int, int, int]) -> torch.Tensor:
+    i0, i1, i2 = idx
+    if i1 == i0 + 1 and i2 == i0 + 2:
+        return tensor[..., i0 : i0 + 3]
+    return tensor[..., [i0, i1, i2]]
+
+
+def _gather_triplet_np(arr: np.ndarray, idx: tuple[int, int, int]) -> np.ndarray:
+    i0, i1, i2 = idx
+    if i1 == i0 + 1 and i2 == i0 + 2:
+        return arr[..., i0 : i0 + 3]
+    return arr[..., [i0, i1, i2]]
+
+
+_DEFAULT_PPO_DANGER_IDX = _resolve_triplet_indices(
+    {name: i for i, name in enumerate(PPO_SIGNAL_LABELS)},
+    ("danger_forward", "danger_left", "danger_right"),
+)
+
+
+def valid_action_mask_from_signals(
+    signals: torch.Tensor,
+    *,
+    danger_idx: tuple[int, int, int] | None = _DEFAULT_PPO_DANGER_IDX,
+) -> torch.Tensor:
     """Возвращает булеву маску допустимых действий (запрещает смертельные, если есть хотя бы 1 безопасное)."""
-    dangers = signals[..., DANGER_START_IDX : DANGER_START_IDX + len(MODEL_ACTION_LABELS)]
+    if danger_idx is None or signals.shape[-1] <= max(danger_idx):
+        return torch.ones((*signals.shape[:-1], len(MODEL_ACTION_LABELS)), dtype=torch.bool, device=signals.device)
+    dangers = _gather_triplet_torch(signals, danger_idx)
     valid = dangers < 0.5
     none_valid = ~valid.any(dim=-1, keepdim=True)
     return torch.where(none_valid, torch.ones_like(valid, dtype=torch.bool), valid)
+
+
+def _evaluate_ppo_pre_step_risks(
+    env: object,
+    state: np.ndarray,
+    action: int,
+    precomputed_tail_dist: int | None = None,
+) -> tuple[bool, bool, int, bool]:
+    """Версия evaluate_pre_step_risks для PPO, переиспользующая BFS-расстояние к хвосту из Numba."""
+    next_tail_blocked = float(state[TAIL_BLOCKED_START_IDX + action]) > 0.5
+    is_tail_close = float(state[TAIL_CLOSE_START_IDX + action]) > 0.5
+
+    is_transition_to_tail_loss = False
+    tail_dist = -1
+    if next_tail_blocked or is_tail_close:
+        if precomputed_tail_dist is not None:
+            td = int(precomputed_tail_dist)
+            current_tail_blocked = td < -1
+            tail_dist = td if td > 0 else -1
+        else:
+            tail_path = env._shortest_path_to_tail()  # type: ignore[attr-defined]
+            tail_dist = len(tail_path) if tail_path else -1
+            current_tail_blocked = tail_path is None
+        is_transition_to_tail_loss = (not current_tail_blocked) and next_tail_blocked
+
+    current_partition = float(state[FOOD_REACHABLE_IDX]) < 0.5
+    next_partition = float(state[PARTITION_START_IDX + action]) > 0.5
+    is_transition_to_partition = (not current_partition) and next_partition
+    return is_transition_to_tail_loss, is_tail_close, tail_dist, is_transition_to_partition
 
 
 def compute_ppo_v2_shaped_reward(
@@ -188,8 +265,9 @@ class PPOAgent:
 
     def __init__(
         self,
-        global_signal_count: int = len(PPO_SIGNAL_LABELS),
+        global_signal_count: int | None = None,
         *,
+        signal_labels: Sequence[str] | None = None,
         device: torch.device | None = None,
         map_channels: int = PPO_MAP_CHANNELS,
         map_size: int = PPO_MAP_SIZE,
@@ -221,7 +299,46 @@ class PPOAgent:
         polish_min_fill: float = PPO_POLISH_MIN_FILL,
     ) -> None:
         self.device = device or torch.device("cpu")
-        self.global_signal_count = int(global_signal_count)
+        if self.device.type == "cpu" and hasattr(torch, "set_flush_denormal"):
+            torch.set_flush_denormal(True)
+        if signal_labels is not None:
+            resolved_labels = tuple(signal_labels)
+        elif global_signal_count is None or int(global_signal_count) == len(PPO_SIGNAL_LABELS):
+            resolved_labels = tuple(PPO_SIGNAL_LABELS)
+        elif int(global_signal_count) == len(GLOBAL_SIGNAL_LABELS):
+            resolved_labels = tuple(GLOBAL_SIGNAL_LABELS)
+        elif int(global_signal_count) < len(PPO_SIGNAL_LABELS):
+            resolved_labels = tuple(PPO_SIGNAL_LABELS[: int(global_signal_count)])
+        else:
+            resolved_labels = tuple(PPO_SIGNAL_LABELS) + tuple(
+                f"signal_{idx}" for idx in range(len(PPO_SIGNAL_LABELS), int(global_signal_count))
+            )
+        self.signal_labels: tuple[str, ...] = resolved_labels
+        self.global_signal_count = (
+            len(self.signal_labels)
+            if (signal_labels is not None or global_signal_count is None)
+            else int(global_signal_count)
+        )
+        self._label_to_idx: dict[str, int] = {name: i for i, name in enumerate(self.signal_labels)}
+        self._danger_idx = _resolve_triplet_indices(
+            self._label_to_idx, ("danger_forward", "danger_left", "danger_right")
+        )
+        self._tail_blocked_idx = _resolve_triplet_indices(
+            self._label_to_idx, ("tail_blocked_forward", "tail_blocked_left", "tail_blocked_right")
+        )
+        self._prev_act_idx = _resolve_triplet_indices(
+            self._label_to_idx, ("prev_act_forward", "prev_act_left", "prev_act_right")
+        )
+        self._hunger_critical_idx: int | None = self._label_to_idx.get("hunger_critical")
+        self._hunger_ratio_idx: int | None = self._label_to_idx.get("hunger_ratio")
+        if len(self.signal_labels) == self.global_signal_count and all(
+            name in PPO_FEATURE_ID_BY_NAME for name in self.signal_labels
+        ):
+            self.feature_ids_array: np.ndarray | None = np.asarray(
+                ppo_feature_indices(self.signal_labels), dtype=np.int32
+            )
+        else:
+            self.feature_ids_array = None
         self.map_channels = int(map_channels)
         self.map_size = int(map_size)
         self.conv1_channels = int(conv1_channels)
@@ -268,6 +385,7 @@ class PPOAgent:
         # Лёгкая копия весов для неблокирующего показа живой игры во время optimize()
         self.inference_net = PPORecurrentResNet(**net_kwargs).to(self.device)
         self._inference_lock = threading.Lock()
+        self._step_cuda_graph_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._fast_infer_weights: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.ema_tau: float = float(PPO_EMA_TAU)
         self.ema_updates: int = 0
@@ -375,31 +493,50 @@ class PPOAgent:
         return base * (1.0 - frac)
 
     def _masked_policy_logits(self, logits: torch.Tensor, signals: torch.Tensor) -> torch.Tensor:
-        valid_mask = valid_action_mask_from_signals(signals)
+        valid_mask = valid_action_mask_from_signals(signals, danger_idx=self._danger_idx)
         adjusted = logits
         eff_bias = self.effective_tail_bias()
-        if eff_bias != 0.0 and signals.shape[-1] >= TAIL_BLOCKED_START_IDX + len(MODEL_ACTION_LABELS):
-            tail_blocked = signals[..., TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + len(MODEL_ACTION_LABELS)] > 0.5
+        tb_idx = self._tail_blocked_idx
+        if eff_bias != 0.0 and tb_idx is not None and signals.shape[-1] > max(tb_idx):
+            tail_blocked = _gather_triplet_torch(signals, tb_idx) > 0.5
             safe_and_tail_ok = valid_mask & (~tail_blocked)
             has_tail_ok = safe_and_tail_ok.any(dim=-1, keepdim=True)
             penalize_mask = has_tail_ok & valid_mask & tail_blocked
             adjusted = torch.where(penalize_mask, adjusted - eff_bias, adjusted)
         return adjusted.masked_fill(~valid_mask, -1e9)
 
-    def _masked_policy_logits_np(self, logits_np: np.ndarray, sig_np: np.ndarray) -> np.ndarray:
+    def _masked_policy_logits_np(
+        self,
+        logits_np: np.ndarray,
+        sig_np: np.ndarray,
+        *,
+        risk_sig: np.ndarray | None = None,
+    ) -> np.ndarray:
         n_act = len(MODEL_ACTION_LABELS)
-        dangers = sig_np[DANGER_START_IDX : DANGER_START_IDX + n_act]
+        if self._danger_idx is not None and sig_np.size > max(self._danger_idx):
+            dangers = _gather_triplet_np(sig_np, self._danger_idx)
+        elif risk_sig is not None and risk_sig.size >= DANGER_START_IDX + n_act:
+            dangers = risk_sig[DANGER_START_IDX : DANGER_START_IDX + n_act]
+        else:
+            dangers = np.zeros(n_act, dtype=np.float32)
+
         valid = dangers < 0.5
         if not np.any(valid):
             valid = np.ones(n_act, dtype=np.bool_)
         adjusted = logits_np.astype(np.float32, copy=True)
         eff_bias = self.effective_tail_bias()
-        if eff_bias != 0.0 and sig_np.size >= TAIL_BLOCKED_START_IDX + n_act:
-            tail_blocked = sig_np[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
-            safe_and_tail_ok = valid & (~tail_blocked)
-            if np.any(safe_and_tail_ok):
-                penalize = valid & tail_blocked
-                adjusted[penalize] -= float(eff_bias)
+        if eff_bias != 0.0:
+            if self._tail_blocked_idx is not None and sig_np.size > max(self._tail_blocked_idx):
+                tail_blocked = _gather_triplet_np(sig_np, self._tail_blocked_idx) > 0.5
+            elif risk_sig is not None and risk_sig.size >= TAIL_BLOCKED_START_IDX + n_act:
+                tail_blocked = risk_sig[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
+            else:
+                tail_blocked = None
+            if tail_blocked is not None:
+                safe_and_tail_ok = valid & (~tail_blocked)
+                if np.any(safe_and_tail_ok):
+                    penalize = valid & tail_blocked
+                    adjusted[penalize] -= float(eff_bias)
         adjusted[~valid] = -1e9
         return adjusted
 
@@ -654,6 +791,9 @@ class PPOAgent:
         sig_t: torch.Tensor | np.ndarray,
         masked_logits: torch.Tensor | np.ndarray | None = None,
         hunger_ratio: float | None = None,
+        *,
+        risk_sig: np.ndarray | None = None,
+        rng: random.Random | None = None,
     ) -> tuple[int, bool, int]:
         """Fix #2: голодное сэмплирование строго между безопасными tb=0 ходами (0 Lookahead)."""
         greedy_action = int(np.argmax(probs_np))
@@ -664,14 +804,16 @@ class PPOAgent:
 
         temp = 0.0
         min_prob = PPO_HUNGRY_SAMPLE_MIN_PROB
-        if hunger_ratio is not None:
-            hr = float(hunger_ratio)
+        eff_hr: float | None = float(hunger_ratio) if hunger_ratio is not None else None
+        if eff_hr is None and self._hunger_ratio_idx is not None and sig_np.size > self._hunger_ratio_idx:
+            eff_hr = float(sig_np[self._hunger_ratio_idx])
+        if eff_hr is not None:
             for thr, t_val, p_val in PPO_HUNGRY_ESCALATE_TIERS:
-                if hr >= thr:
+                if eff_hr >= thr:
                     temp = t_val
                     min_prob = p_val
                     break
-        elif sig_np.size > HUNGER_CRITICAL_IDX and float(sig_np[HUNGER_CRITICAL_IDX]) > 0.5:
+        elif self._hunger_critical_idx is not None and sig_np.size > self._hunger_critical_idx and float(sig_np[self._hunger_critical_idx]) > 0.5:
             temp = PPO_CRIT_HUNGER_TEMP
             min_prob = PPO_HUNGRY_SAMPLE_MIN_PROB
 
@@ -691,9 +833,20 @@ class PPOAgent:
                 scaled_np = probs_np.astype(np.float64)
 
             n_act = len(MODEL_ACTION_LABELS)
-            if sig_np.size >= TAIL_BLOCKED_START_IDX + n_act:
-                dng = sig_np[DANGER_START_IDX : DANGER_START_IDX + n_act]
-                tb = sig_np[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act]
+            dng: np.ndarray | None = None
+            tb: np.ndarray | None = None
+            if (
+                self._danger_idx is not None
+                and self._tail_blocked_idx is not None
+                and sig_np.size > max(max(self._danger_idx), max(self._tail_blocked_idx))
+            ):
+                dng = _gather_triplet_np(sig_np, self._danger_idx)
+                tb = _gather_triplet_np(sig_np, self._tail_blocked_idx)
+            elif risk_sig is not None and risk_sig.size >= TAIL_BLOCKED_START_IDX + n_act:
+                dng = risk_sig[DANGER_START_IDX : DANGER_START_IDX + n_act]
+                tb = risk_sig[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act]
+
+            if dng is not None and tb is not None:
                 safe_tb0 = (dng < 0.5) & (tb < 0.5)
                 if np.any(safe_tb0):
                     scaled_np = np.where(safe_tb0, scaled_np, 0.0)
@@ -706,13 +859,20 @@ class PPOAgent:
             if total > 0.0:
                 p_norm = filtered / total
                 if int((p_norm > 0.0).sum()) >= 2:
-                    chosen = int(np.random.choice(len(p_norm), p=p_norm))
+                    if rng is not None:
+                        chosen = int(rng.choices(range(len(p_norm)), weights=p_norm.tolist(), k=1)[0])
+                    else:
+                        chosen = int(np.random.choice(len(p_norm), p=p_norm))
                     return chosen, (chosen != greedy_action), greedy_action
         return greedy_action, False, greedy_action
 
-    @staticmethod
-    def _is_episode_start_sig(sig_np: np.ndarray) -> bool:
-        return sig_np.size >= 44 and float(sig_np[41:44].sum()) < 0.5
+    def _is_episode_start_sig(self, sig_np: np.ndarray) -> bool:
+        if self._prev_act_idx is None:
+            return False
+        i0, i1, i2 = self._prev_act_idx
+        if sig_np.size <= max(i0, i1, i2):
+            return False
+        return (float(sig_np[i0]) + float(sig_np[i1]) + float(sig_np[i2])) < 0.5
 
     def _prepare_single_obs(
         self,
@@ -741,6 +901,7 @@ class PPOAgent:
         *,
         ego_map: np.ndarray | None = None,
         hunger_ratio: float | None = None,
+        risk_sig: np.ndarray | None = None,
     ) -> tuple[int, np.ndarray, bool, int]:
         """Неблокирующий выбор хода для показательной змейки и оценки на EMA-сети."""
         sig_np, sig_t, map_t = self._prepare_single_obs(state, ego_map)
@@ -751,11 +912,11 @@ class PPOAgent:
             logits, value, h_next = self.inference_net.forward_step(sig_t, map_t, self._showcase_h)
             self._showcase_h.copy_(h_next)
         logits_np = logits[0].detach().cpu().numpy().astype(np.float32)
-        masked_np = self._masked_policy_logits_np(logits_np, sig_np)
+        masked_np = self._masked_policy_logits_np(logits_np, sig_np, risk_sig=risk_sig)
         probs_np = self._softmax_np(masked_np)
         self.last_value = float(value[0].item()) if value.numel() else 0.0
         action, was_random, greedy_action = self._pick_eval_action(
-            probs_np, sig_np, masked_np, hunger_ratio=hunger_ratio
+            probs_np, sig_np, masked_np, hunger_ratio=hunger_ratio, risk_sig=risk_sig
         )
         return action, probs_np, was_random, greedy_action
 
@@ -766,9 +927,12 @@ class PPOAgent:
         *,
         ego_map: np.ndarray | None = None,
         hunger_ratio: float | None = None,
+        risk_sig: np.ndarray | None = None,
     ) -> tuple[int, np.ndarray, bool, int]:
         if self.ema_active:
-            return self.select_showcase_action(state, ego_map=ego_map, hunger_ratio=hunger_ratio)
+            return self.select_showcase_action(
+                state, ego_map=ego_map, hunger_ratio=hunger_ratio, risk_sig=risk_sig
+            )
         return self.select_action(state, ego_map=ego_map, training=False)
 
     @torch.inference_mode()
@@ -800,7 +964,100 @@ class PPOAgent:
             was_random = False
         return action, probs[0].detach().cpu().numpy().astype(np.float32), was_random, greedy_action
 
-    @torch.inference_mode()
+    def _fast_step_eval(
+        self,
+        sig_t: torch.Tensor,
+        map_t: torch.Tensor,
+        h_in: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Использует кэшированный CUDA/HIP Graph на GPU для батч-инференса при статичной форме."""
+        net = self.online_net
+        bsz = int(sig_t.shape[0])
+    def _get_step_cuda_graph(self, bsz: int) -> dict[str, Any] | None:
+        """Возвращает или перехватывает CUDA/HIP Graph для статического батч-шага на GPU."""
+        net = self.online_net
+        can_use_graph = (
+            self.device.type == "cuda"
+            and bsz >= 8
+            and type(net).forward_step is PPORecurrentResNet.forward_step
+            and "forward_step" not in net.__dict__
+        )
+        if not can_use_graph:
+            return None
+
+        cache_key = (
+            id(net),
+            bsz,
+            net.sig_dim,
+            net.map_channels,
+            net.map_size,
+            net.gru_dim,
+            int(net.stem[0].weight.data_ptr()),
+        )
+        entry = self._step_cuda_graph_cache.get(cache_key)
+        if entry is not None:
+            return entry
+
+        try:
+            with torch.no_grad():
+                s_buf = torch.empty((bsz, net.sig_dim), dtype=torch.float32, device=self.device)
+                m_nhwc_buf = torch.empty(
+                    (bsz, net.map_size, net.map_size, net.map_channels),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                m_buf = m_nhwc_buf.permute(0, 3, 1, 2)
+                h_buf = torch.empty((1, bsz, net.gru_dim), dtype=torch.float32, device=self.device)
+                stream = torch.cuda.Stream(device=self.device)
+                stream.wait_stream(torch.cuda.current_stream(device=self.device))
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        _ = net.forward_step(s_buf, m_buf, h_buf)
+                torch.cuda.current_stream(device=self.device).wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out_log, out_val, out_h = net.forward_step(s_buf, m_buf, h_buf)
+                    out_lv = torch.cat([out_log, out_val.unsqueeze(-1)], dim=-1)
+                entry = {
+                    "graph": graph,
+                    "s_buf": s_buf,
+                    "m_nhwc_buf": m_nhwc_buf,
+                    "m_buf": m_buf,
+                    "h_buf": h_buf,
+                    "out_log": out_log,
+                    "out_val": out_val,
+                    "out_h": out_h,
+                    "out_lv": out_lv,
+                }
+                self._step_cuda_graph_cache.clear()
+                self._step_cuda_graph_cache[cache_key] = entry
+                return entry
+        except Exception:
+            return None
+
+    def _fast_step_eval(
+        self,
+        sig_t: torch.Tensor,
+        map_t: torch.Tensor,
+        h_in: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Использует кэшированный CUDA/HIP Graph на GPU для батч-инференса при статичной форме."""
+        net = self.online_net
+        bsz = int(sig_t.shape[0])
+        if int(sig_t.shape[1]) != net.sig_dim or map_t.shape != (bsz, net.map_channels, net.map_size, net.map_size) or h_in.shape != (1, bsz, net.gru_dim):
+            return net.forward_step(sig_t, map_t, h_in)
+        entry = self._get_step_cuda_graph(bsz)
+        if entry is None:
+            return net.forward_step(sig_t, map_t, h_in)
+
+        with torch.no_grad():
+            entry["s_buf"].copy_(sig_t)
+            entry["m_buf"].copy_(map_t)
+            entry["h_buf"].copy_(h_in)
+            entry["graph"].replay()
+            return entry["out_log"].clone(), entry["out_val"].clone(), entry["out_h"].clone()
+
+    @torch.no_grad()
     def select_batch_actions(
         self,
         states: np.ndarray,
@@ -809,39 +1066,71 @@ class PPOAgent:
         *,
         training: bool = True,
         maps_nhwc: np.ndarray | None = None,
+        risk_states: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor]:
         if self.online_net.training:
             self.online_net.eval()
-        sig_t = torch.from_numpy(states).to(self.device)
-        if maps_nhwc is not None:
-            map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(self.device)
-        elif maps is not None:
-            map_t = torch.from_numpy(maps).to(self.device)
-        else:
-            map_t = torch.zeros((states.shape[0], self.map_channels, self.map_size, self.map_size), device=self.device)
-
-        if h_in is None:
-            h_in = torch.zeros(1, states.shape[0], self.gru_dim, dtype=torch.float32, device=self.device)
-        else:
-            h_in = h_in.to(self.device)
-
-        logits_t, values_t, h_next = self.online_net.forward_step(sig_t, map_t, h_in)
-        logits_np = logits_t.cpu().numpy()
-        values_np = values_t.cpu().numpy()
-
+        bsz = int(states.shape[0])
         n_act = len(MODEL_ACTION_LABELS)
-        dangers = states[:, DANGER_START_IDX : DANGER_START_IDX + n_act]
+        graph_entry = (
+            self._get_step_cuda_graph(bsz)
+            if (maps_nhwc is not None and int(states.shape[1]) == self.online_net.sig_dim and self.map_channels == self.online_net.map_channels and self.map_size == self.online_net.map_size)
+            else None
+        )
+        if graph_entry is not None and maps_nhwc is not None:
+            graph_entry["s_buf"].copy_(torch.from_numpy(states))
+            graph_entry["m_nhwc_buf"].copy_(torch.from_numpy(maps_nhwc))
+            if h_in is None:
+                graph_entry["h_buf"].zero_()
+            else:
+                graph_entry["h_buf"].copy_(h_in)
+            graph_entry["graph"].replay()
+            lv_np = graph_entry["out_lv"].cpu().numpy()
+            logits_np = lv_np[:, :n_act]
+            values_np = lv_np[:, n_act]
+            h_next = graph_entry["out_h"].clone()
+        else:
+            sig_t = torch.from_numpy(states).to(self.device)
+            if maps_nhwc is not None:
+                map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(self.device)
+            elif maps is not None:
+                map_t = torch.from_numpy(maps).to(self.device)
+            else:
+                map_t = torch.zeros((bsz, self.map_channels, self.map_size, self.map_size), device=self.device)
+
+            if h_in is None:
+                h_in = torch.zeros(1, bsz, self.gru_dim, dtype=torch.float32, device=self.device)
+            else:
+                h_in = h_in.to(self.device)
+
+            logits_t, values_t, h_next = self._fast_step_eval(sig_t, map_t, h_in)
+            logits_np = logits_t.cpu().numpy()
+            values_np = values_t.cpu().numpy()
+
+        if self._danger_idx is not None and states.shape[1] > max(self._danger_idx):
+            dangers = _gather_triplet_np(states, self._danger_idx)
+        elif risk_states is not None and risk_states.shape[1] >= DANGER_START_IDX + n_act:
+            dangers = risk_states[:, DANGER_START_IDX : DANGER_START_IDX + n_act]
+        else:
+            dangers = np.zeros((states.shape[0], n_act), dtype=np.float32)
+
         valid = dangers < 0.5
         none_valid = ~valid.any(axis=1, keepdims=True)
         valid = np.where(none_valid, True, valid)
 
         eff_bias = self.effective_tail_bias()
         adjusted = logits_np
-        if eff_bias != 0.0 and states.shape[1] >= TAIL_BLOCKED_START_IDX + n_act:
-            tb = states[:, TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
-            safe_and_ok = valid & (~tb)
-            has_ok = safe_and_ok.any(axis=1, keepdims=True)
-            adjusted = np.where(has_ok & valid & tb, adjusted - float(eff_bias), adjusted)
+        if eff_bias != 0.0:
+            if self._tail_blocked_idx is not None and states.shape[1] > max(self._tail_blocked_idx):
+                tb = _gather_triplet_np(states, self._tail_blocked_idx) > 0.5
+            elif risk_states is not None and risk_states.shape[1] >= TAIL_BLOCKED_START_IDX + n_act:
+                tb = risk_states[:, TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
+            else:
+                tb = None
+            if tb is not None:
+                safe_and_ok = valid & (~tb)
+                has_ok = safe_and_ok.any(axis=1, keepdims=True)
+                adjusted = np.where(has_ok & valid & tb, adjusted - float(eff_bias), adjusted)
 
         masked = np.where(valid, adjusted, -1e9).astype(np.float32, copy=False)
         shifted = masked - masked.max(axis=1, keepdims=True)
@@ -869,7 +1158,7 @@ class PPOAgent:
             h_next,
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def estimate_values(
         self,
         states: np.ndarray,
@@ -880,18 +1169,33 @@ class PPOAgent:
     ) -> np.ndarray:
         if self.online_net.training:
             self.online_net.eval()
+        bsz = int(states.shape[0])
+        graph_entry = (
+            self._get_step_cuda_graph(bsz)
+            if (maps_nhwc is not None and int(states.shape[1]) == self.online_net.sig_dim and self.map_channels == self.online_net.map_channels and self.map_size == self.online_net.map_size)
+            else None
+        )
+        if graph_entry is not None and maps_nhwc is not None:
+            graph_entry["s_buf"].copy_(torch.from_numpy(states))
+            graph_entry["m_nhwc_buf"].copy_(torch.from_numpy(maps_nhwc))
+            if h_in is None:
+                graph_entry["h_buf"].zero_()
+            else:
+                graph_entry["h_buf"].copy_(h_in)
+            graph_entry["graph"].replay()
+            return graph_entry["out_val"].cpu().numpy().astype(np.float32, copy=False)
         sig_t = torch.from_numpy(states).to(self.device)
         if maps_nhwc is not None:
             map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(self.device)
         elif maps is not None:
             map_t = torch.from_numpy(maps).to(self.device)
         else:
-            map_t = torch.zeros((states.shape[0], self.map_channels, self.map_size, self.map_size), device=self.device)
+            map_t = torch.zeros((bsz, self.map_channels, self.map_size, self.map_size), device=self.device)
         if h_in is None:
-            h_in = torch.zeros(1, states.shape[0], self.gru_dim, dtype=torch.float32, device=self.device)
+            h_in = torch.zeros(1, bsz, self.gru_dim, dtype=torch.float32, device=self.device)
         else:
             h_in = h_in.to(self.device)
-        _, values_t, _ = self.online_net.forward_step(sig_t, map_t, h_in)
+        _, values_t, _ = self._fast_step_eval(sig_t, map_t, h_in)
         return values_t.cpu().numpy().astype(np.float32, copy=False)
 
     def effective_rollout_steps(self) -> int:
@@ -1012,19 +1316,22 @@ class PPOAgent:
         T_use = n_segs * L
         C = n_segs * B
 
-        def to_chunks(arr: np.ndarray) -> torch.Tensor:
+        def to_chunks_np(arr: np.ndarray) -> np.ndarray:
             sub = arr[:T_use].reshape(n_segs, L, B, *arr.shape[2:])
-            sub = np.swapaxes(sub, 1, 2).reshape(C, L, *arr.shape[2:])
-            return torch.from_numpy(np.ascontiguousarray(sub)).to(self.device)
+            return np.ascontiguousarray(np.swapaxes(sub, 1, 2).reshape(C, L, *arr.shape[2:]))
+
+        def to_chunks(arr: np.ndarray) -> torch.Tensor:
+            return torch.from_numpy(to_chunks_np(arr)).to(self.device)
 
         c_sig = to_chunks(self._rb_sig)
-        c_map = to_chunks(self._rb_map).permute(0, 1, 4, 2, 3)  # (C, L, 6, H, W)
+        c_map_nhwc = to_chunks(self._rb_map)  # (C, L, H, W, 6) — сохраняем NHWC для zero-copy channels_last
         c_act = to_chunks(self._rb_act)
         c_logp = to_chunks(self._rb_logp)
         c_val = to_chunks(self._rb_val)
         c_adv = to_chunks(advantages)
         c_ret = to_chunks(returns)
-        c_pdone = to_chunks(self._rb_prev_done)
+        c_pdone_np = to_chunks_np(self._rb_prev_done)
+        c_pdone = torch.from_numpy(c_pdone_np).to(self.device)
         h_starts = np.ascontiguousarray(self._rb_h_in[:T_use:L].reshape(C, self.gru_dim))
         c_h0 = torch.from_numpy(h_starts).to(self.device)
 
@@ -1039,28 +1346,49 @@ class PPOAgent:
         eff_vf_clip = max(self.vf_clip_coef, ret_std * 0.5) if self.vf_clip_coef > 0.0 else 0.0
         mb = max(1, min(self.minibatch_chunks, C))
         critic_only = self._critic_warmup_updates > 0
+        use_fast_seq = (
+            type(self.online_net).forward_seq is PPORecurrentResNet.forward_seq
+            and "forward_seq" not in self.online_net.__dict__
+        )
 
         self.online_net.train()
-        tot_loss_acc = 0.0
-        pg_acc = 0.0
-        vf_acc = 0.0
-        ent_acc = 0.0
-        kl_acc = 0.0
-        val_acc = 0.0
+        tot_loss_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        pg_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        vf_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        ent_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        kl_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        val_t = torch.zeros((), dtype=torch.float32, device=self.device)
         updates_in_opt = 0
         early_stopped = False
 
         for _ in range(self.epochs):
-            perm = torch.randperm(C)
+            perm_cpu = torch.randperm(C)
+            perm_np = perm_cpu.numpy()
             for start in range(0, C, mb):
-                idx = perm[start : start + mb]
+                idx_cpu = perm_cpu[start : start + mb]
+                idx_np = perm_np[start : start + mb]
+                idx = idx_cpu.to(self.device)
                 m = int(idx.numel())
-                sig_mb = c_sig[idx].transpose(0, 1)
-                map_mb = c_map[idx].transpose(0, 1)
+                mb_has_done = bool(c_pdone_np[idx_np].any())
                 pdone_mb = c_pdone[idx].transpose(0, 1)
                 h0_mb = c_h0[idx].unsqueeze(0)
 
-                logits_seq, vals_seq, _ = self.online_net.forward_seq(sig_mb, map_mb, h0_mb, pdone_mb)
+                if use_fast_seq:
+                    sig_ml = c_sig[idx]
+                    map_ml = c_map_nhwc[idx]
+                    logits_seq, vals_seq, _ = self.online_net._forward_seq_nhwc_ml_to_lm(
+                        sig_ml,
+                        map_ml,
+                        h0_mb,
+                        pdone_mb,
+                        has_done=mb_has_done,
+                    )
+                    sig_mb = sig_ml.transpose(0, 1)
+                else:
+                    sig_mb = c_sig[idx].transpose(0, 1)
+                    map_mb = c_map_nhwc[idx].transpose(0, 1).contiguous().permute(0, 1, 4, 2, 3)
+                    logits_seq, vals_seq, _ = self.online_net.forward_seq(sig_mb, map_mb, h0_mb, pdone_mb)
+
                 masked_logits = self._masked_policy_logits(logits_seq, sig_mb)
 
                 flat_logits = masked_logits.reshape(L * m, -1)
@@ -1079,12 +1407,12 @@ class PPOAgent:
 
                 log_ratio = new_logp - old_logp_mb
                 ratio = log_ratio.exp()
-                with torch.no_grad():
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                approx_kl_t = ((ratio - 1.0) - log_ratio).mean().detach()
 
-                if not critic_only and cur_tkl is not None and updates_in_opt > 0 and approx_kl > 1.5 * cur_tkl:
-                    early_stopped = True
-                    break
+                if not critic_only and cur_tkl is not None and updates_in_opt > 0:
+                    if float(approx_kl_t.item()) > 1.5 * cur_tkl:
+                        early_stopped = True
+                        break
 
                 pg1 = -adv_mb * ratio
                 pg2 = -adv_mb * torch.clamp(ratio, 1.0 - cur_clip, 1.0 + cur_clip)
@@ -1105,15 +1433,22 @@ class PPOAgent:
                 torch.nn.utils.clip_grad_norm_(self.online_net.parameters(), PPO_MAX_GRAD_NORM)
                 self.optimizer.step()
 
-                tot_loss_acc += float(loss.item())
-                pg_acc += float(pg_loss.item())
-                vf_acc += float(v_loss.item())
-                ent_acc += float(entropy.item())
-                kl_acc += approx_kl
-                val_acc += float(new_vals.mean().item())
+                tot_loss_t.add_(loss.detach())
+                pg_t.add_(pg_loss.detach())
+                vf_t.add_(v_loss.detach())
+                ent_t.add_(entropy.detach())
+                kl_t.add_(approx_kl_t)
+                val_t.add_(new_vals.detach().mean())
                 updates_in_opt += 1
             if early_stopped:
                 break
+
+        tot_loss_acc = float(tot_loss_t.item()) if updates_in_opt > 0 else 0.0
+        pg_acc = float(pg_t.item()) if updates_in_opt > 0 else 0.0
+        vf_acc = float(vf_t.item()) if updates_in_opt > 0 else 0.0
+        ent_acc = float(ent_t.item()) if updates_in_opt > 0 else 0.0
+        kl_acc = float(kl_t.item()) if updates_in_opt > 0 else 0.0
+        val_acc = float(val_t.item()) if updates_in_opt > 0 else 0.0
 
         self._rb_ptr = 0
         if updates_in_opt == 0:
@@ -1181,6 +1516,7 @@ class PPOAgent:
     def move_to_device(self, device: torch.device) -> None:
         if device == self.device:
             return
+        self._step_cuda_graph_cache.clear()
         self.device = device
         self.online_net = self.online_net.to(self.device)
         self._live_h = self._live_h.to(self.device)
@@ -1245,6 +1581,7 @@ class PPOAgent:
             "stride1": int(self.stride1),
             "resblocks": int(self.resblocks),
             "sig_dim": int(self.global_signal_count),
+            "signal_labels": list(self.signal_labels),
             "policy_net": policy_cpu,
             "optimizer": opt_state,
             "total_updates": int(self.total_updates),
@@ -1276,6 +1613,7 @@ class PPOAgent:
         return payload
 
     def import_checkpoint(self, payload: dict[str, object]) -> None:
+        self._step_cuda_graph_cache.clear()
         policy_state = payload.get("policy_net")
         if not isinstance(policy_state, dict):
             policy_state = payload.get("online_net")
@@ -1525,6 +1863,9 @@ class ParallelPPORunner:
         self._polish_sweep_idx = 0
 
         self._batch_states: np.ndarray | None = None
+        self._batch_risk_states: np.ndarray | None = None
+        self._batch_tail_dists: np.ndarray | None = None
+        self._ponr_was_tb0: list[bool] = [False for _ in range(self.num_envs)]
         self._batch_maps: np.ndarray | None = None
         self._batch_maps_nhwc: np.ndarray | None = None
         self._pb_max_cells: int = 0
@@ -1541,6 +1882,10 @@ class ParallelPPORunner:
         self._pb_tt_lens: np.ndarray | None = None
         self._pb_rh_xy: np.ndarray | None = None
         self._pb_rh_lens: np.ndarray | None = None
+        self._pb_rh_counts: np.ndarray | None = None
+        self._slot_obs_sync_keys: list[tuple[int, int, int, int, int] | None] = [
+            None for _ in range(self.num_envs)
+        ]
         self._pb_blk: np.ndarray | None = None
         self._pb_vis: np.ndarray | None = None
         self._pb_q: np.ndarray | None = None
@@ -1550,6 +1895,17 @@ class ParallelPPORunner:
         self._pb_tmp_sig: np.ndarray | None = None
         self._pb_tmp_area: np.ndarray | None = None
         self._pb_tmp_ego: np.ndarray | None = None
+        self._pb2_blk: np.ndarray | None = None
+        self._pb2_vis: np.ndarray | None = None
+        self._pb2_q: np.ndarray | None = None
+        self._pb2_par: np.ndarray | None = None
+        self._pb2_ttl: np.ndarray | None = None
+        self._pb2_reach: np.ndarray | None = None
+        self._pb2_tmp_sig: np.ndarray | None = None
+        self._pb2_tmp_area: np.ndarray | None = None
+        self._pb2_tmp_cand: np.ndarray | None = None
+        self._pb2_tmp_ego: np.ndarray | None = None
+        self._pb2_tmp_pool: np.ndarray | None = None
         self._step_rewards = np.zeros(self.num_envs, dtype=np.float32)
         self._step_dones = np.zeros(self.num_envs, dtype=np.float32)
         self._configure_slots(self.board_size, board_sizes=board_sizes)
@@ -1585,6 +1941,7 @@ class ParallelPPORunner:
         self._state_snapshots = [deque(maxlen=8) for _ in range(self.num_envs)]
         self._ponr_ring = [deque(maxlen=8) for _ in range(self.num_envs)]
         self._ponr_snap = [None for _ in range(self.num_envs)]
+        self._ponr_was_tb0 = [False for _ in range(self.num_envs)]
         self.is_replay_env = [False for _ in range(self.num_envs)]
         self._active_replay_entry = [None for _ in range(self.num_envs)]
 
@@ -1608,6 +1965,7 @@ class ParallelPPORunner:
         self.display_index = 0
         self.last_completed_env_payload = None
         self._pb_board_sizes = None
+        self._slot_obs_sync_keys = [None for _ in range(self.num_envs)]
 
     def multiboard_summary(self) -> str:
         if not self.is_multiboard:
@@ -1633,6 +1991,7 @@ class ParallelPPORunner:
         for snap_q in self._ponr_ring:
             snap_q.clear()
         self._ponr_snap = [None for _ in range(self.num_envs)]
+        self._ponr_was_tb0 = [False for _ in range(self.num_envs)]
 
     def reset_all(
         self,
@@ -1731,7 +2090,13 @@ class ParallelPPORunner:
             return chosen["state"], chosen
         return chosen, None
 
-    def _reset_env_slot(self, idx: int, *, active_replay_count: int | None = None) -> None:
+    def _reset_env_slot(
+        self,
+        idx: int,
+        *,
+        active_replay_count: int | None = None,
+        zero_h: bool = True,
+    ) -> None:
         env = self.envs[idx]
         slot_bs = self.slot_boards[idx]
         self.episode_rewards[idx] = 0.0
@@ -1739,10 +2104,12 @@ class ParallelPPORunner:
         self._state_snapshots[idx].clear()
         self._ponr_ring[idx].clear()
         self._ponr_snap[idx] = None
+        self._ponr_was_tb0[idx] = False
         self._active_replay_entry[idx] = None
         self.prev_actions[idx] = -1
         self.prev_dones[idx] = 1.0
-        self.h_states[:, idx, :].zero_()
+        if zero_h:
+            self.h_states[:, idx, :].zero_()
 
         fail_buf = self.failure_buffers_by_board.get(slot_bs, self.failure_replay_buffer)
         end_buf = self.endgame_buffers_by_board.get(slot_bs, self.endgame_failure_buffer)
@@ -1765,22 +2132,25 @@ class ParallelPPORunner:
             env.reset(return_obs=False)
             self.is_replay_env[idx] = False
 
-    def _ensure_parallel_bfs_buffers(self, map_sz: int, map_ch: int) -> None:
-        max_cells = max((int(bs) * int(bs) for bs in self.slot_boards), default=100)
+    def _ensure_parallel_bfs_buffers(self, map_sz: int, map_ch: int, *, need_rh_xy: bool = False) -> None:
+        max_cells = max((int(env.board_size) * int(env.board_size) for env in self.envs), default=100)
         b = self.num_envs
-        max_rh = max(64, max_cells * 3)
+        max_rh = max(64, max_cells * 3) if need_rh_xy else 1
+        has_rh_xy = self._pb_rh_xy is not None and self._pb_rh_xy.shape[1] >= max_rh
         if (
             self._pb_board_sizes is not None
             and self._pb_max_cells == max_cells
             and self._pb_win == map_sz
+            and self._pb_rh_counts is not None
             and self._batch_maps_nhwc is not None
             and self._batch_maps_nhwc.shape == (b, map_sz, map_sz, map_ch)
+            and ((not need_rh_xy) or has_rh_xy)
         ):
             return
         self._pb_max_cells = max_cells
         self._pb_max_rh = max_rh
         self._pb_win = map_sz
-        self._pb_board_sizes = np.array(self.slot_boards, dtype=np.int32)
+        self._pb_board_sizes = np.array([int(env.board_size) for env in self.envs], dtype=np.int32)
         self._pb_snakes_xy = np.zeros((b, max_cells, 2), dtype=np.int32)
         self._pb_snake_lens = np.zeros(b, dtype=np.int32)
         self._pb_dirs = np.zeros(b, dtype=np.int32)
@@ -1789,8 +2159,9 @@ class ParallelPPORunner:
         self._pb_h_lims = np.zeros(b, dtype=np.float64)
         self._pb_tt_xy = np.zeros((b, 4, 2), dtype=np.int32)
         self._pb_tt_lens = np.zeros(b, dtype=np.int32)
-        self._pb_rh_xy = np.zeros((b, max_rh, 2), dtype=np.int32)
-        self._pb_rh_lens = np.zeros(b, dtype=np.int32)
+        self._pb_rh_counts = np.zeros((b, max_cells), dtype=np.int32)
+        self._pb_rh_xy = np.zeros((b, max_rh, 2), dtype=np.int32) if need_rh_xy else None
+        self._pb_rh_lens = np.zeros(b, dtype=np.int32) if need_rh_xy else None
         self._pb_blk = np.zeros(max_cells, dtype=np.int32)
         self._pb_vis = np.zeros(max_cells, dtype=np.int32)
         self._pb_q = np.zeros(max_cells, dtype=np.int32)
@@ -1800,21 +2171,48 @@ class ParallelPPORunner:
         self._pb_tmp_sig = np.zeros(34, dtype=np.float32)
         self._pb_tmp_area = np.zeros(3, dtype=np.float32)
         self._pb_tmp_ego = np.zeros((4, map_sz, map_sz), dtype=np.float32)
+        self._pb2_blk = None
         self._batch_maps_nhwc = np.empty((b, map_sz, map_sz, map_ch), dtype=np.float32)
+        self._slot_obs_sync_keys = [None for _ in range(b)]
+
+    def _ensure_parallel_prange_buffers(self, map_sz: int) -> None:
+        b = self.num_envs
+        max_cells = self._pb_max_cells
+        if self._pb2_blk is not None and self._pb2_blk.shape == (b, max_cells) and self._pb2_tmp_ego is not None and self._pb2_tmp_ego.shape[2] == map_sz:
+            return
+        self._pb2_blk = np.zeros((b, max_cells), dtype=np.int32)
+        self._pb2_vis = np.zeros((b, max_cells), dtype=np.int32)
+        self._pb2_q = np.zeros((b, max_cells), dtype=np.int32)
+        self._pb2_par = np.zeros((b, max_cells), dtype=np.int32)
+        self._pb2_ttl = np.zeros((b, max_cells), dtype=np.float32)
+        self._pb2_reach = np.zeros((b, max_cells), dtype=np.float32)
+        self._pb2_tmp_sig = np.zeros((b, 34), dtype=np.float32)
+        self._pb2_tmp_area = np.zeros((b, 3), dtype=np.float32)
+        self._pb2_tmp_cand = np.zeros((b, 19), dtype=np.float32)
+        self._pb2_tmp_ego = np.zeros((b, 4, map_sz, map_sz), dtype=np.float32)
+        self._pb2_tmp_pool = np.zeros((b, 74), dtype=np.float32)
 
     def _fill_batch_obs_nhwc(self, agent: PPOAgent) -> tuple[np.ndarray, np.ndarray]:
         sig_dim = int(agent.global_signal_count)
+        risk_dim = len(GLOBAL_SIGNAL_LABELS)
         map_sz = int(agent.map_size)
         map_ch = int(agent.map_channels)
         if self._batch_states is None or self._batch_states.shape != (self.num_envs, sig_dim):
             self._batch_states = np.empty((self.num_envs, sig_dim), dtype=np.float32)
+        if self._batch_risk_states is None or self._batch_risk_states.shape != (self.num_envs, risk_dim):
+            self._batch_risk_states = np.empty((self.num_envs, risk_dim), dtype=np.float32)
+        if self._batch_tail_dists is None or self._batch_tail_dists.shape != (self.num_envs,):
+            self._batch_tail_dists = np.empty(self.num_envs, dtype=np.int32)
 
+        feature_ids = getattr(agent, "feature_ids_array", None)
         if (
             NUMBA_AVAILABLE
-            and sig_dim == len(PPO_SIGNAL_LABELS)
+            and feature_ids is not None
+            and sig_dim == int(feature_ids.shape[0])
             and map_ch == PPO_MAP_CHANNELS
         ):
-            self._ensure_parallel_bfs_buffers(map_sz, map_ch)
+            use_fast_rhgrid = all(hasattr(env, "_fast_batch_views") for env in self.envs)
+            self._ensure_parallel_bfs_buffers(map_sz, map_ch, need_rh_xy=not use_fast_rhgrid)
             assert self._pb_board_sizes is not None
             assert self._pb_snakes_xy is not None
             assert self._pb_snake_lens is not None
@@ -1824,63 +2222,225 @@ class ParallelPPORunner:
             assert self._pb_h_lims is not None
             assert self._pb_tt_xy is not None
             assert self._pb_tt_lens is not None
-            assert self._pb_rh_xy is not None
-            assert self._pb_rh_lens is not None
             assert self._batch_maps_nhwc is not None
-            for b_i, env in enumerate(self.envs):
-                bs = int(env.board_size)
-                self._pb_board_sizes[b_i] = bs
-                sl = len(env.snake)
-                self._pb_snake_lens[b_i] = sl
-                self._pb_snakes_xy[b_i, :sl] = env.snake
-                self._pb_dirs[b_i] = int(env.direction)
-                self._pb_foods_xy[b_i, 0] = int(env.food[0])
-                self._pb_foods_xy[b_i, 1] = int(env.food[1])
-                self._pb_steps_nf[b_i] = int(env.steps_without_food)
-                self._pb_h_lims[b_i] = max(1.0, float(hunger_budget_for(env.score, bs)))
-                tl = len(env.tail_track)
-                self._pb_tt_lens[b_i] = tl
-                if tl:
-                    self._pb_tt_xy[b_i, :tl] = env.tail_track
-                rl = min(self._pb_max_rh, len(env.recent_heads))
-                self._pb_rh_lens[b_i] = rl
-                if rl:
-                    self._pb_rh_xy[b_i, :rl] = list(env.recent_heads)[-rl:]
 
-            compute_batch_ppo_v2_obs_numba(
-                self._pb_board_sizes,
-                self._pb_snakes_xy,
-                self._pb_snake_lens,
-                self._pb_dirs,
-                self._pb_foods_xy,
-                self._pb_steps_nf,
-                self._pb_h_lims,
-                self._pb_tt_xy,
-                self._pb_tt_lens,
-                self._pb_rh_xy,
-                self._pb_rh_lens,
-                self.prev_actions,
-                map_sz,
-                self._pb_blk,
-                self._pb_vis,
-                self._pb_q,
-                self._pb_par,
-                self._pb_ttl,
-                self._pb_reach,
-                self._pb_tmp_sig,
-                self._pb_tmp_area,
-                self._pb_tmp_ego,
-                self._batch_states,
-                self._batch_maps_nhwc,
-            )
+            if use_fast_rhgrid:
+                assert self._pb_rh_counts is not None
+                for b_i, env in enumerate(self.envs):
+                    bs = int(env.board_size)
+                    self._pb_board_sizes[b_i] = bs
+                    self._pb_dirs[b_i] = int(env.direction)
+                    self._pb_foods_xy[b_i, 0] = int(env.food[0])
+                    self._pb_foods_xy[b_i, 1] = int(env.food[1])
+                    self._pb_steps_nf[b_i] = int(env.steps_without_food)
+                    self._pb_h_lims[b_i] = max(1.0, float(hunger_budget_for(env.score, bs)))
+
+                    snake_xy, tt_xy, rh_grid = env._fast_batch_views()
+                    rev = int(getattr(env, "_fast_sync_rev", -1))
+                    sc = int(env.step_count)
+                    sl = int(snake_xy.shape[0])
+                    slot_key = (id(env), rev, sc, bs, sl)
+                    if self._slot_obs_sync_keys[b_i] != slot_key:
+                        self._slot_obs_sync_keys[b_i] = slot_key
+                        self._pb_snake_lens[b_i] = sl
+                        if sl > 0:
+                            self._pb_snakes_xy[b_i, :sl] = snake_xy
+                        tl = int(tt_xy.shape[0])
+                        self._pb_tt_lens[b_i] = tl
+                        if tl > 0:
+                            self._pb_tt_xy[b_i, :tl] = tt_xy
+                        cells = bs * bs
+                        if cells > 0:
+                            self._pb_rh_counts[b_i, :cells] = rh_grid
+            else:
+                assert self._pb_rh_xy is not None
+                assert self._pb_rh_lens is not None
+                for b_i, env in enumerate(self.envs):
+                    bs = int(env.board_size)
+                    self._pb_board_sizes[b_i] = bs
+                    sl = len(env.snake)
+                    self._pb_snake_lens[b_i] = sl
+                    self._pb_snakes_xy[b_i, :sl] = env.snake
+                    self._pb_dirs[b_i] = int(env.direction)
+                    self._pb_foods_xy[b_i, 0] = int(env.food[0])
+                    self._pb_foods_xy[b_i, 1] = int(env.food[1])
+                    self._pb_steps_nf[b_i] = int(env.steps_without_food)
+                    self._pb_h_lims[b_i] = max(1.0, float(hunger_budget_for(env.score, bs)))
+                    tl = len(env.tail_track)
+                    self._pb_tt_lens[b_i] = tl
+                    if tl:
+                        self._pb_tt_xy[b_i, :tl] = env.tail_track
+                    rh = env.recent_heads
+                    n_rh = len(rh)
+                    if n_rh <= self._pb_max_rh:
+                        self._pb_rh_lens[b_i] = n_rh
+                        if n_rh:
+                            self._pb_rh_xy[b_i, :n_rh] = rh
+                    else:
+                        self._pb_rh_lens[b_i] = self._pb_max_rh
+                        self._pb_rh_xy[b_i, : self._pb_max_rh] = list(rh)[-self._pb_max_rh :]
+
+            if self.num_envs >= 4 and numba_get_num_threads() > 1:
+                self._ensure_parallel_prange_buffers(map_sz)
+                assert self._pb2_blk is not None
+                assert self._pb2_vis is not None
+                assert self._pb2_q is not None
+                assert self._pb2_par is not None
+                assert self._pb2_ttl is not None
+                assert self._pb2_reach is not None
+                assert self._pb2_tmp_sig is not None
+                assert self._pb2_tmp_area is not None
+                assert self._pb2_tmp_cand is not None
+                assert self._pb2_tmp_ego is not None
+                assert self._pb2_tmp_pool is not None
+                if use_fast_rhgrid:
+                    assert self._pb_rh_counts is not None
+                    compute_batch_ppo_spec_rhgrid_parallel_numba(
+                        self._pb_board_sizes,
+                        self._pb_snakes_xy,
+                        self._pb_snake_lens,
+                        self._pb_dirs,
+                        self._pb_foods_xy,
+                        self._pb_steps_nf,
+                        self._pb_h_lims,
+                        self._pb_tt_xy,
+                        self._pb_tt_lens,
+                        self._pb_rh_counts,
+                        self.prev_actions,
+                        feature_ids,
+                        map_sz,
+                        self._pb2_blk,
+                        self._pb2_vis,
+                        self._pb2_q,
+                        self._pb2_par,
+                        self._pb2_ttl,
+                        self._pb2_reach,
+                        self._pb2_tmp_sig,
+                        self._pb2_tmp_area,
+                        self._pb2_tmp_cand,
+                        self._pb2_tmp_ego,
+                        self._pb2_tmp_pool,
+                        self._batch_states,
+                        self._batch_risk_states,
+                        self._batch_maps_nhwc,
+                        self._batch_tail_dists,
+                    )
+                else:
+                    assert self._pb_rh_xy is not None
+                    assert self._pb_rh_lens is not None
+                    compute_batch_ppo_spec_with_tdist_parallel_numba(
+                        self._pb_board_sizes,
+                        self._pb_snakes_xy,
+                        self._pb_snake_lens,
+                        self._pb_dirs,
+                        self._pb_foods_xy,
+                        self._pb_steps_nf,
+                        self._pb_h_lims,
+                        self._pb_tt_xy,
+                        self._pb_tt_lens,
+                        self._pb_rh_xy,
+                        self._pb_rh_lens,
+                        self.prev_actions,
+                        feature_ids,
+                        map_sz,
+                        self._pb2_blk,
+                        self._pb2_vis,
+                        self._pb2_q,
+                        self._pb2_par,
+                        self._pb2_ttl,
+                        self._pb2_reach,
+                        self._pb2_tmp_sig,
+                        self._pb2_tmp_area,
+                        self._pb2_tmp_cand,
+                        self._pb2_tmp_ego,
+                        self._pb2_tmp_pool,
+                        self._batch_states,
+                        self._batch_risk_states,
+                        self._batch_maps_nhwc,
+                        self._batch_tail_dists,
+                    )
+            elif use_fast_rhgrid:
+                assert self._pb_rh_counts is not None
+                compute_batch_ppo_spec_rhgrid_numba(
+                    self._pb_board_sizes,
+                    self._pb_snakes_xy,
+                    self._pb_snake_lens,
+                    self._pb_dirs,
+                    self._pb_foods_xy,
+                    self._pb_steps_nf,
+                    self._pb_h_lims,
+                    self._pb_tt_xy,
+                    self._pb_tt_lens,
+                    self._pb_rh_counts,
+                    self.prev_actions,
+                    feature_ids,
+                    map_sz,
+                    self._pb_blk,
+                    self._pb_vis,
+                    self._pb_q,
+                    self._pb_par,
+                    self._pb_ttl,
+                    self._pb_reach,
+                    self._pb_tmp_sig,
+                    self._pb_tmp_area,
+                    self._pb_tmp_ego,
+                    self._batch_states,
+                    self._batch_risk_states,
+                    self._batch_maps_nhwc,
+                    self._batch_tail_dists,
+                )
+            else:
+                assert self._pb_rh_xy is not None
+                assert self._pb_rh_lens is not None
+                compute_batch_ppo_spec_with_tdist_numba(
+                    self._pb_board_sizes,
+                    self._pb_snakes_xy,
+                    self._pb_snake_lens,
+                    self._pb_dirs,
+                    self._pb_foods_xy,
+                    self._pb_steps_nf,
+                    self._pb_h_lims,
+                    self._pb_tt_xy,
+                    self._pb_tt_lens,
+                    self._pb_rh_xy,
+                    self._pb_rh_lens,
+                    self.prev_actions,
+                    feature_ids,
+                    map_sz,
+                    self._pb_blk,
+                    self._pb_vis,
+                    self._pb_q,
+                    self._pb_par,
+                    self._pb_ttl,
+                    self._pb_reach,
+                    self._pb_tmp_sig,
+                    self._pb_tmp_area,
+                    self._pb_tmp_ego,
+                    self._batch_states,
+                    self._batch_risk_states,
+                    self._batch_maps_nhwc,
+                    self._batch_tail_dists,
+                )
             return self._batch_states, self._batch_maps_nhwc
+
+        self._batch_tail_dists = None
 
         if self._batch_maps is None or self._batch_maps.shape != (self.num_envs, map_ch, map_sz, map_sz):
             self._batch_maps = np.empty((self.num_envs, map_ch, map_sz, map_sz), dtype=np.float32)
         if self._batch_maps_nhwc is None or self._batch_maps_nhwc.shape != (self.num_envs, map_sz, map_sz, map_ch):
             self._batch_maps_nhwc = np.empty((self.num_envs, map_sz, map_sz, map_ch), dtype=np.float32)
+        agent_labels = getattr(agent, "signal_labels", None)
         for idx, env in enumerate(self.envs):
-            self._batch_states[idx] = env.get_ppo_signals()
+            self._batch_risk_states[idx] = env.get_extra_signals()
+            if feature_ids is not None and sig_dim == int(feature_ids.shape[0]):
+                self._batch_states[idx] = env.get_ppo_signals(feature_ids=feature_ids)
+            elif agent_labels is not None and len(agent_labels) == sig_dim and all(
+                name in PPO_FEATURE_ID_BY_NAME for name in agent_labels
+            ):
+                self._batch_states[idx] = env.get_ppo_signals(signal_labels=agent_labels)
+            else:
+                full = env.get_ppo_signals()
+                self._batch_states[idx] = full[:sig_dim] if full.size >= sig_dim else np.pad(full, (0, sig_dim - full.size))
             self._batch_maps[idx] = env.get_egocentric_map(map_sz)
         np.copyto(self._batch_maps_nhwc, self._batch_maps.transpose(0, 2, 3, 1))
         return self._batch_states, self._batch_maps_nhwc
@@ -1931,10 +2491,12 @@ class ParallelPPORunner:
             self._polish_mining_initialized = True
             self._next_polish_mine_upd = int(agent.total_updates) + PPO_POLISH_MINE_INTERVAL
 
-        if self.h_states.shape[2] != agent.gru_dim:
-            self.h_states = torch.zeros(1, self.num_envs, agent.gru_dim, dtype=torch.float32)
+        if self.h_states.shape[2] != agent.gru_dim or self.h_states.device != agent.device:
+            self.h_states = torch.zeros(1, self.num_envs, agent.gru_dim, dtype=torch.float32, device=agent.device)
 
         states, maps_nhwc = self._fill_batch_obs_nhwc(agent)
+        risk_states = self._batch_risk_states
+        assert risk_states is not None
         h_in = self.h_states.clone()
         prev_dones_step = self.prev_dones.copy()
 
@@ -1944,6 +2506,7 @@ class ParallelPPORunner:
             h_in,
             training=True,
             maps_nhwc=maps_nhwc,
+            risk_states=risk_states,
         )
         self.last_probs = probs_np
         self.last_greedy_actions = greedy_actions
@@ -1953,43 +2516,60 @@ class ParallelPPORunner:
         step_rewards.fill(0.0)
         step_dones.fill(0.0)
         completed: list[dict[str, Any]] = []
+        reset_indices: list[int] = []
         use_2a_v1 = bool(agent.polish_mode)
 
         for idx, env in enumerate(self.envs):
             slot_bs = self.slot_boards[idx]
             is_replay = self.is_replay_env[idx]
             allow_rec = slot_bs not in self.suppress_stochastic_boards
-            state = states[idx]
+            risk_state = risk_states[idx]
 
-            dng = state[DANGER_START_IDX : DANGER_START_IDX + 3]
-            tb = state[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3]
-            part = state[PARTITION_START_IDX : PARTITION_START_IDX + 3]
-            has_tb0_alt = bool(np.any((dng < 0.5) & (tb < 0.5)))
+            d0 = float(risk_state[DANGER_START_IDX]) < 0.5
+            d1 = float(risk_state[DANGER_START_IDX + 1]) < 0.5
+            d2 = float(risk_state[DANGER_START_IDX + 2]) < 0.5
+            tb0 = float(risk_state[TAIL_BLOCKED_START_IDX]) < 0.5
+            tb1 = float(risk_state[TAIL_BLOCKED_START_IDX + 1]) < 0.5
+            tb2 = float(risk_state[TAIL_BLOCKED_START_IDX + 2]) < 0.5
+            p0 = float(risk_state[PARTITION_START_IDX]) < 0.5
+            p1 = float(risk_state[PARTITION_START_IDX + 1]) < 0.5
+            p2 = float(risk_state[PARTITION_START_IDX + 2]) < 0.5
+            has_tb0_alt = (d0 and tb0) or (d1 and tb1) or (d2 and tb2)
 
             # Оптимизация скорости: не делаем лишние снимки на подавленных (mined-only) картах
+            # и лениво подбираем PONR-снимок только при потере безопасного выхода (или при смерти)
             if not is_replay and allow_rec:
-                snap_fn = getattr(env, "export_fast_snapshot", env.export_state)
-                if env.step_count % self.failure_snapshot_interval == 0:
-                    self._state_snapshots[idx].append((int(env.step_count), snap_fn()))
-                if env.step_count % 4 == 0:
-                    self._ponr_ring[idx].append((int(env.step_count), snap_fn()))
-                if has_tb0_alt and self._ponr_ring[idx]:
-                    cand_ponr = _pick_ponr_snap(self._ponr_ring[idx], int(env.step_count), slot_bs)
-                    if cand_ponr is not None:
-                        self._ponr_snap[idx] = cand_ponr
+                cur_step = int(env.step_count)
+                need_snap_5 = (cur_step % self.failure_snapshot_interval == 0)
+                need_snap_4 = (cur_step % 4 == 0)
+                if need_snap_5 or need_snap_4:
+                    snap_obj = getattr(env, "export_fast_snapshot", env.export_state)()
+                    if need_snap_5:
+                        self._state_snapshots[idx].append((cur_step, snap_obj))
+                    if need_snap_4:
+                        self._ponr_ring[idx].append((cur_step, snap_obj))
+                if has_tb0_alt:
+                    self._ponr_was_tb0[idx] = True
+                elif self._ponr_was_tb0[idx]:
+                    if self._ponr_ring[idx]:
+                        cand_ponr = _pick_ponr_snap(self._ponr_ring[idx], cur_step - 1, slot_bs)
+                        if cand_ponr is not None:
+                            self._ponr_snap[idx] = cand_ponr
+                    self._ponr_was_tb0[idx] = False
 
             act = int(actions[idx])
             was_random = act != int(greedy_actions[idx])
-            next_tb = bool(tb[act] > 0.5)
+            next_tb = float(risk_state[TAIL_BLOCKED_START_IDX + act]) > 0.5
             voluntary_tb = next_tb and has_tb0_alt
-            tb_conflict_partition = (not next_tb) and (not bool(np.any((dng < 0.5) & (tb < 0.5) & (part < 0.5))))
+            tb_conflict_partition = (not next_tb) and (not ((d0 and tb0 and p0) or (d1 and tb1 and p1) or (d2 and tb2 and p2)))
 
-            pre_step_risks = evaluate_pre_step_risks(env, state, act)
-            is_endgame = float(state[ENDGAME_IDX]) > 0.5
-            is_hunger_critical = float(state[HUNGER_CRITICAL_IDX]) > 0.5
-            is_pocket_split = float(state[POCKET_SPLIT_START_IDX + act]) > 0.5
-            is_pocket_merge = float(state[POCKET_MERGE_START_IDX + act]) > 0.5
-            food_reachable = float(state[FOOD_REACHABLE_IDX]) > 0.5
+            td_pre = int(self._batch_tail_dists[idx]) if self._batch_tail_dists is not None else None
+            pre_step_risks = _evaluate_ppo_pre_step_risks(env, risk_state, act, precomputed_tail_dist=td_pre)
+            is_endgame = float(risk_state[ENDGAME_IDX]) > 0.5
+            is_hunger_critical = float(risk_state[HUNGER_CRITICAL_IDX]) > 0.5
+            is_pocket_split = float(risk_state[POCKET_SPLIT_START_IDX + act]) > 0.5
+            is_pocket_merge = float(risk_state[POCKET_MERGE_START_IDX + act]) > 0.5
+            food_reachable = float(risk_state[FOOD_REACHABLE_IDX]) > 0.5
             old_food_dist = abs(env.snake[0][0] - env.food[0]) + abs(env.snake[0][1] - env.food[1])
 
             abs_dir = relative_to_absolute(env.direction, act)
@@ -2052,6 +2632,10 @@ class ParallelPPORunner:
                     if reason != "victory" and passes_min and allow_failure_record:
                         rewind_state = None
                         if reason in ("body_collision", "wall_collision"):
+                            if self._ponr_was_tb0[idx] and self._ponr_ring[idx]:
+                                cand = _pick_ponr_snap(self._ponr_ring[idx], int(env.step_count) - 1, slot_bs)
+                                if cand is not None:
+                                    self._ponr_snap[idx] = cand
                             cand = self._ponr_snap[idx]
                             if cand is not None and not bool(cand.get("done", False)) and int(cand.get("board_size", slot_bs)) == slot_bs:
                                 rewind_state = cand
@@ -2095,11 +2679,15 @@ class ParallelPPORunner:
                     if (not self.is_multiboard and self.replay_env_count >= 2 and float(getattr(agent, "best_fill_ratio", 0.0)) >= 0.95)
                     else self.replay_env_count
                 )
-                self._reset_env_slot(idx, active_replay_count=active_replay_cnt)
+                self._reset_env_slot(idx, active_replay_count=active_replay_cnt, zero_h=False)
+                reset_indices.append(idx)
             else:
                 self.prev_actions[idx] = act
                 self.prev_dones[idx] = 0.0
-                self.h_states[:, idx, :].copy_(h_next[:, idx, :])
+
+        self.h_states.copy_(h_next)
+        if reset_indices:
+            self.h_states[:, reset_indices, :] = 0.0
 
         agent.store_rollout_step(
             states,
@@ -2156,6 +2744,7 @@ def mine_greedy_failures_ponr(
             replay_env_count=0,
             gru_dim=agent.gru_dim,
         )
+        local_runner.h_states = local_runner.h_states.to(agent.device)
         cap = board_size * board_size * 100
         net = agent.inference_net if agent.ema_active else agent.online_net
         net.eval()
@@ -2176,36 +2765,41 @@ def mine_greedy_failures_ponr(
         active = [True] * n_slots
         aborted = False
 
-        with torch.inference_mode():
+        with torch.no_grad():
             while done_count < episodes:
                 if should_abort is not None and should_abort():
                     aborted = True
                     break
                 states, maps_nhwc = local_runner._fill_batch_obs_nhwc(agent)
+                risk_states = local_runner._batch_risk_states
+                assert risk_states is not None
                 sig_t = torch.from_numpy(states).to(agent.device)
                 map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(agent.device)
-                logits_t, _, h_next = net.forward_step(sig_t, map_t, local_runner.h_states.to(agent.device))
+                logits_t, _, h_next = net.forward_step(sig_t, map_t, local_runner.h_states)
                 logits_np = logits_t.cpu().numpy()
+                local_runner.h_states.copy_(h_next)
+                reset_indices: list[int] = []
 
                 for i in range(n_slots):
                     if not active[i]:
                         continue
                     env = local_runner.envs[i]
                     sig = states[i]
+                    risk_sig = risk_states[i]
                     snap_fn = getattr(env, "export_fast_snapshot", env.export_state)
                     if env.step_count % 2 == 0:
                         ring_snaps[i].append((int(env.step_count), snap_fn()))
-                    dng = sig[DANGER_START_IDX : DANGER_START_IDX + 3]
-                    tb = sig[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3]
+                    dng = risk_sig[DANGER_START_IDX : DANGER_START_IDX + 3]
+                    tb = risk_sig[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3]
                     if np.any((dng < 0.5) & (tb < 0.5)) and ring_snaps[i]:
                         cand_p = _pick_ponr_snap(ring_snaps[i], int(env.step_count), board_size)
                         if cand_p is not None:
                             ponr_snap[i] = cand_p
 
-                    masked_np = agent._masked_policy_logits_np(logits_np[i], sig)
+                    masked_np = agent._masked_policy_logits_np(logits_np[i], sig, risk_sig=risk_sig)
                     probs_np = agent._softmax_np(masked_np)
                     hr = float(env.steps_without_food) / max(1.0, float(hunger_budget_for(env.score, board_size)))
-                    act, _, _ = agent._pick_eval_action(probs_np, sig, masked_np, hunger_ratio=hr)
+                    act, _, _ = agent._pick_eval_action(probs_np, sig, masked_np, hunger_ratio=hr, risk_sig=risk_sig)
                     env.step(relative_to_absolute(env.direction, act), return_obs=False)
 
                     if not env.done and env.last_reason == "apple":
@@ -2244,7 +2838,7 @@ def mine_greedy_failures_ponr(
                         if started < episodes:
                             env.reset(return_obs=False)
                             local_runner.prev_actions[i] = -1
-                            local_runner.h_states[:, i, :].zero_()
+                            reset_indices.append(i)
                             last_eat_snap[i] = snap_fn()
                             ring_snaps[i].clear()
                             ponr_snap[i] = None
@@ -2253,7 +2847,9 @@ def mine_greedy_failures_ponr(
                             active[i] = False
                     else:
                         local_runner.prev_actions[i] = act
-                        local_runner.h_states[:, i, :].copy_(h_next[:, i, :])
+
+                if reset_indices:
+                    local_runner.h_states[:, reset_indices, :] = 0.0
 
         return {
             "board": board_size,

@@ -1,7 +1,12 @@
 from __future__ import annotations
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_IS_ROCM_HIP = bool(getattr(torch.version, "hip", None))
+if _IS_ROCM_HIP:
+    os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "0")
 from backend_config import (
     HIDDEN_LAYER_1,
     HIDDEN_LAYER_2,
@@ -494,18 +499,109 @@ class PPORecurrentResNet(nn.Module):
                 ego_map = ego_map.to(device=target_device, dtype=target_dtype, memory_format=torch.channels_last)
         return signals, ego_map
 
+    def _gru_step_fast(self, fused: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Одношаговое обновление GRU без MIOpen RNN (безопасно и быстро на ROCm/HIP)."""
+        hx = h.squeeze(0)
+        gi = F.linear(fused, self.gru.weight_ih_l0, self.gru.bias_ih_l0)
+        gh = F.linear(hx, self.gru.weight_hh_l0, self.gru.bias_hh_l0)
+        i_r, i_i, i_n = gi.chunk(3, 1)
+        h_r, h_i, h_n = gh.chunk(3, 1)
+        r = torch.sigmoid(i_r + h_r)
+        z = torch.sigmoid(i_i + h_i)
+        n = torch.tanh(i_n + r * h_n)
+        hx_next = n + z * (hx - n)
+        return hx_next.unsqueeze(0), hx_next.unsqueeze(0)
+
+    def _gru_seq_fast(
+        self,
+        fused_tb: torch.Tensor,
+        h: torch.Tensor,
+        prev_dones_tb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Последовательный BPTT GRU с единой проекцией входа и маской эпизодов без синхронизаций GPU."""
+        t_len, bsz, dim = int(fused_tb.shape[0]), int(fused_tb.shape[1]), int(fused_tb.shape[2])
+        w_ih, b_ih = self.gru.weight_ih_l0, self.gru.bias_ih_l0
+        w_hh, b_hh = self.gru.weight_hh_l0, self.gru.bias_hh_l0
+        gi_all = F.linear(fused_tb.reshape(t_len * bsz, dim), w_ih, b_ih).view(t_len, bsz, 3 * dim)
+        hx = h.squeeze(0)
+        outs: list[torch.Tensor] = []
+        keep_mask = (1.0 - prev_dones_tb).unsqueeze(-1) if prev_dones_tb is not None else None
+        for t in range(t_len):
+            if keep_mask is not None:
+                hx = hx * keep_mask[t]
+            gi = gi_all[t]
+            gh = F.linear(hx, w_hh, b_hh)
+            i_r, i_i, i_n = gi.chunk(3, 1)
+            h_r, h_i, h_n = gh.chunk(3, 1)
+            r = torch.sigmoid(i_r + h_r)
+            z = torch.sigmoid(i_i + h_i)
+            n = torch.tanh(i_n + r * h_n)
+            hx = n + z * (hx - n)
+            outs.append(hx)
+        return torch.stack(outs, dim=0), hx.unsqueeze(0)
+
+    def _apply_gru_seq(
+        self,
+        fused_tb: torch.Tensor,
+        h: torch.Tensor,
+        prev_dones_tb: torch.Tensor | None,
+        has_done: bool | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        t_len, bsz = int(fused_tb.shape[0]), int(fused_tb.shape[1])
+        use_hip_fast = (
+            _IS_ROCM_HIP
+            and fused_tb.is_cuda
+            and self.gru.num_layers == 1
+            and not self.gru.bidirectional
+        )
+        if use_hip_fast:
+            pd = prev_dones_tb if (prev_dones_tb is not None and has_done is not False) else None
+            return self._gru_seq_fast(fused_tb, h, pd)
+
+        use_cudnn = not (_IS_ROCM_HIP and fused_tb.is_cuda)
+        no_done = (
+            prev_dones_tb is None
+            or has_done is False
+            or (has_done is None and not bool(prev_dones_tb.any().item()))
+        )
+        with torch.backends.cudnn.flags(enabled=use_cudnn):
+            if no_done:
+                return self.gru(fused_tb, h)
+            assert prev_dones_tb is not None
+            reset_ts = torch.nonzero(prev_dones_tb.any(dim=1), as_tuple=False).flatten().tolist()
+            outs: list[torch.Tensor] = []
+            cur_t = 0
+            for rt in reset_ts:
+                if rt > cur_t:
+                    seg_out, h = self.gru(fused_tb[cur_t:rt], h)
+                    outs.append(seg_out)
+                mask = (1.0 - prev_dones_tb[rt]).view(1, bsz, 1)
+                h = h * mask
+                cur_t = rt
+            if cur_t < t_len:
+                seg_out, h = self.gru(fused_tb[cur_t:t_len], h)
+                outs.append(seg_out)
+            return torch.cat(outs, dim=0), h
+
     def forward_step(
         self,
         sig: torch.Tensor,
         map_nchw: torch.Tensor,
         h: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Одношаговый батч-инференс: sig (B, 44), map_nchw (B, C, H, W), h (1, B, G)."""
+        """Одношаговый батч-инференс: sig (B, 46), map_nchw (B, C, H, W), h (1, B, G)."""
         bsz = int(sig.shape[0])
         if h is None:
             h = torch.zeros(1, bsz, self.gru_dim, dtype=sig.dtype, device=sig.device)
         fused = self._fuse_batch(sig, map_nchw)
-        gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        if _IS_ROCM_HIP and fused.is_cuda:
+            if self.gru.num_layers == 1 and not self.gru.bidirectional:
+                gru_out, h_next = self._gru_step_fast(fused, h)
+            else:
+                with torch.backends.cudnn.flags(enabled=False):
+                    gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        else:
+            gru_out, h_next = self.gru(fused.unsqueeze(0), h)
         feat = gru_out.squeeze(0) + fused
         logits = self.actor(feat)
         values = self.critic(feat).squeeze(-1)
@@ -517,6 +613,8 @@ class PPORecurrentResNet(nn.Module):
         map_tb: torch.Tensor,
         h0: torch.Tensor | None = None,
         prev_dones_tb: torch.Tensor | None = None,
+        *,
+        has_done: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Последовательный BPTT через C++ GRU с маскированием скрытого состояния на границах эпизодов."""
         T, B = int(sig_tb.shape[0]), int(sig_tb.shape[1])
@@ -529,27 +627,39 @@ class PPORecurrentResNet(nn.Module):
         flat_map = map_tb.reshape(T * B, self.map_channels, self.map_size, self.map_size)
         fused = self._fuse_batch(flat_sig, flat_map).reshape(T, B, self.gru_dim)
 
-        if prev_dones_tb is None or not bool(prev_dones_tb.any().item()):
-            gru_out, h = self.gru(fused, h)
-        else:
-            reset_ts = torch.nonzero(prev_dones_tb.any(dim=1), as_tuple=False).flatten().tolist()
-            outs: list[torch.Tensor] = []
-            cur_t = 0
-            for rt in reset_ts:
-                if rt > cur_t:
-                    seg_out, h = self.gru(fused[cur_t:rt], h)
-                    outs.append(seg_out)
-                mask = (1.0 - prev_dones_tb[rt]).view(1, B, 1)
-                h = h * mask
-                cur_t = rt
-            if cur_t < T:
-                seg_out, h = self.gru(fused[cur_t:T], h)
-                outs.append(seg_out)
-            gru_out = torch.cat(outs, dim=0)
+        gru_out, h = self._apply_gru_seq(fused, h, prev_dones_tb, has_done)
 
         feat = (gru_out + fused).reshape(T * B, self.gru_dim)
         logits = self.actor(feat).reshape(T, B, len(MODEL_ACTION_LABELS))
         values = self.critic(feat).reshape(T, B)
+        return logits, values, h
+
+    def _forward_seq_nhwc_ml_to_lm(
+        self,
+        sig_ml: torch.Tensor,
+        map_ml_nhwc: torch.Tensor,
+        h0: torch.Tensor | None = None,
+        prev_dones_lm: torch.Tensor | None = None,
+        *,
+        has_done: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Быстрый BPTT: кодирует (m, L) в zero-copy channels_last и транспонирует только 96-dim эмбеддинг."""
+        m, L = int(sig_ml.shape[0]), int(sig_ml.shape[1])
+        if h0 is None:
+            h = torch.zeros(1, m, self.gru_dim, dtype=sig_ml.dtype, device=sig_ml.device)
+        else:
+            h = h0
+
+        flat_sig = sig_ml.reshape(m * L, self.sig_dim)
+        flat_map = map_ml_nhwc.reshape(m * L, self.map_size, self.map_size, self.map_channels).permute(0, 3, 1, 2)
+        fused_ml = self._fuse_batch(flat_sig, flat_map).reshape(m, L, self.gru_dim)
+        fused_lm = fused_ml.transpose(0, 1).contiguous()
+
+        gru_out, h = self._apply_gru_seq(fused_lm, h, prev_dones_lm, has_done)
+
+        feat = (gru_out + fused_lm).reshape(L * m, self.gru_dim)
+        logits = self.actor(feat).reshape(L, m, len(MODEL_ACTION_LABELS))
+        values = self.critic(feat).reshape(L, m)
         return logits, values, h
 
     def forward(
