@@ -58,7 +58,7 @@ def _win_timer_end(enabled: bool) -> None:
         pass
 
 # Импорты только тех констант, которые реально используются
-from backend_config import (
+from .config import (
     AGENT_KINDS,
     BOARD_SIZES,
     DEATH_REASON_ORDER,
@@ -103,15 +103,15 @@ from backend_config import (
     ppo_signal_schema_digest,
 )
 
-from dqn_agent import (
+from .dqn import (
     DQNAgent,
     apply_step_risk_shaping,
     compute_dqn_priority_scale,
     evaluate_pre_step_risks,
     filter_dqn_random_action,
 )
-from ppo_agent import PPOAgent, ParallelPPORunner, build_multiboard_layout, format_multiboard_summary
-from runtime_storage import (
+from .ppo import PPOAgent, ParallelPPORunner, build_multiboard_layout, format_multiboard_summary
+from .storage import (
     checkpoint_filename_for_slug,
     checkpoint_path_for_agent as _checkpoint_path_for_agent,
     clear_aux_stats_store as _clear_aux_stats_store,
@@ -127,9 +127,9 @@ from runtime_storage import (
     weight_display_label,
     write_json_atomic,
 )
-from snake_env import SnakeEnv, relative_to_absolute
-from smart_agent import SmartH5Agent, latest_smart_model_path, smart_model_candidates
-from telemetry import (
+from .env import SnakeEnv, relative_to_absolute
+from .smart import SmartH5Agent, latest_smart_model_path, smart_model_candidates
+from .telemetry import (
     DEATH_TO_SYMBOL,
     SMART_SIGNAL_LABELS,
     SMART_SIGNAL_SHORT_LABELS,
@@ -165,7 +165,7 @@ ALL_SIGNAL_SHORT_LABELS: dict[str, str] = {**SIGNAL_LABELS, **SMART_SIGNAL_SHORT
 # Подпись меняется автоматически при изменении числа/состава сигналов или размеров слоёв
 ARCH_SIGNATURE = f"sig_{GLOBAL_SIGNAL_COUNT}_{HIDDEN_LAYER_1}_{HIDDEN_LAYER_2}"
 PPO_ARCH_SIGNATURE = (
-    f"ppo_v2_gru{PPO_GRU_DIM}_s{PPO_CNN_STRIDE1}_rb{PPO_CNN_RESBLOCKS}_"
+    f"ppo_v2_mingru{PPO_GRU_DIM}_s{PPO_CNN_STRIDE1}_rb{PPO_CNN_RESBLOCKS}_"
     f"c{PPO_CONV1_CHANNELS}_{PPO_CONV2_CHANNELS}_f{PPO_MAP_FEAT_SIZE}_"
     f"map{PPO_MAP_CHANNELS}x{PPO_MAP_SIZE}_sig{PPO_SIGNAL_COUNT}{PPO_SIGNAL_SCHEMA_SUFFIX}"
 )
@@ -187,8 +187,9 @@ def arch_signature_for_agent(agent_kind: str) -> str:
     return PPO_ARCH_SIGNATURE if agent_kind == "ppo" else ARCH_SIGNATURE
 # =========================================================================
 
-STATIC_ROOT = Path(__file__).resolve().parent
-RUNTIME_DIR = STATIC_ROOT / ".runtime"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STATIC_ROOT = PROJECT_ROOT / "frontend"
+RUNTIME_DIR = PROJECT_ROOT / ".runtime"
 AUX_STATS_PATH = RUNTIME_DIR / "snake_model_stats.json"
 ACTIVE_CONTEXT_PATH = RUNTIME_DIR / "active_context.json"
 PID_PATH = RUNTIME_DIR / ".web_backend.pid"
@@ -750,7 +751,7 @@ class SnakeWebBackend:
         if self.mode == "smart":
             self.network_source = self.smart_agent.label
         elif self.agent_kind == "ppo":
-            self.network_source = f"PPO GRU ({PPO_MAP_SIZE}×{PPO_MAP_SIZE})"
+            self.network_source = f"PPO MinGRU ({PPO_MAP_SIZE}×{PPO_MAP_SIZE})"
         else:
             self.network_source = "DQN policy"
 
@@ -3860,7 +3861,7 @@ class SnakeWebBackend:
                 self.lock.release()
 
 def main() -> None:
-    from web_api import main as api_main
+    from .api import main as api_main
     api_main(
         backend_class=SnakeWebBackend,
         static_root=STATIC_ROOT,

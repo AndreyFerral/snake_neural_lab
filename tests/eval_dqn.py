@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend_config import (
+from snake_lab.config import (
     APPLE_STEP_START_IDX,
     DIRECTIONS,
     ENDGAME_IDX,
@@ -31,14 +31,14 @@ from backend_config import (
     POCKET_SPLIT_START_IDX,
     TAIL_BLOCKED_START_IDX,
 )
-from dqn_agent import (
+from snake_lab.dqn import (
     DQNAgent,
     apply_step_risk_shaping,
     compute_dqn_priority_scale,
     evaluate_pre_step_risks,
     filter_dqn_random_action,
 )
-from snake_env import SnakeEnv, relative_to_absolute
+from snake_lab.env import SnakeEnv, relative_to_absolute
 
 
 def _set_seed(seed: int) -> None:

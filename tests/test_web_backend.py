@@ -14,9 +14,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import web_api
-import web_backend
-from backend_config import (
+import snake_lab.api as web_api
+import snake_lab.backend as web_backend
+from snake_lab.config import (
     GLOBAL_SIGNAL_LABELS,
     PPO_MAP_CHANNELS,
     PPO_MAP_SIZE,
@@ -25,8 +25,8 @@ from backend_config import (
     coerce_speed_preset,
     get_speed_preset,
 )
-from dqn_agent import DQNAgent
-from ppo_agent import PPOAgent
+from snake_lab.dqn import DQNAgent
+from snake_lab.ppo import PPOAgent
 
 
 def _reject_nonfinite_json(constant: str) -> None:
@@ -64,6 +64,13 @@ class TestWebBackendAndApi(unittest.TestCase):
                     ppo.online_net.fuse[0].weight.fill_(-0.2345)
                 ppo_ckpt = ppo.export_checkpoint()
                 ppo_ckpt["arch_signature"] = web_backend.PPO_ARCH_SIGNATURE
+                self.assertIn("mingru", web_backend.PPO_ARCH_SIGNATURE)
+                self.assertFalse(
+                    web_backend.is_checkpoint_payload_compatible(
+                        {"arch_signature": web_backend.PPO_ARCH_SIGNATURE.replace("mingru", "gru")},
+                        "ppo",
+                    )
+                )
                 torch.save(ppo_ckpt, tmp / "snake_ppo.pt")
 
                 (tmp / "active_context.json").write_text(
@@ -240,7 +247,7 @@ class TestWebBackendAndApi(unittest.TestCase):
                 web_backend.ACTIVE_CONTEXT_PATH,
                 web_backend.PID_PATH,
                 web_backend.PERF_LOG_PATH,
-                web_api.STATIC_ROOT,
+                web_api.RUNTIME_DIR,
             )
             web_backend.RUNTIME_DIR = tmp
             web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
@@ -250,7 +257,7 @@ class TestWebBackendAndApi(unittest.TestCase):
             (tmp / ".runtime").mkdir(parents=True, exist_ok=True)
             log_text = '{"msg":"Привет, мир!"}\n'
             (tmp / ".runtime" / "debug_log.jsonl").write_text(log_text, encoding="utf-8")
-            web_api.STATIC_ROOT = tmp
+            web_api.RUNTIME_DIR = tmp / ".runtime"
 
             backend = web_backend.SnakeWebBackend(force_cpu=True)
             server = web_api.SnakeHTTPServer(("127.0.0.1", 0), web_api.SnakeRequestHandler, backend)
@@ -280,6 +287,11 @@ class TestWebBackendAndApi(unittest.TestCase):
                     body = resp.read()
                     self.assertEqual(int(resp.headers["Content-Length"]), len(log_text.encode("utf-8")))
                     self.assertEqual(body.decode("utf-8"), log_text)
+
+                for asset in ("/", "/styles.css", "/config.js", "/renderers.js", "/app.js", "/snake.ico"):
+                    with urlopen(f"http://127.0.0.1:{port}{asset}", timeout=2) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertGreater(len(resp.read()), 0)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -290,7 +302,7 @@ class TestWebBackendAndApi(unittest.TestCase):
                     web_backend.ACTIVE_CONTEXT_PATH,
                     web_backend.PID_PATH,
                     web_backend.PERF_LOG_PATH,
-                    web_api.STATIC_ROOT,
+                    web_api.RUNTIME_DIR,
                 ) = orig_paths
 
 
@@ -305,7 +317,7 @@ class TestWebBackendAndApi(unittest.TestCase):
         if payload.get("polish_mode"):
             self.assertTrue(agent.ema_active)
             self.assertTrue(agent.polish_mode)
-        from snake_env import SnakeEnv
+        from snake_lab.env import SnakeEnv
         env = SnakeEnv(board_size=10)
         sig = env.get_ppo_signals()
         ego = env.get_egocentric_map(agent.map_size)
@@ -1021,7 +1033,7 @@ class TestWebBackendAndApi(unittest.TestCase):
 
     def test_polish_mining_aborts_immediately_and_switches_cancel_eval(self) -> None:
         import time
-        from ppo_agent import ParallelPPORunner, mine_greedy_failures_ponr
+        from snake_lab.ppo import ParallelPPORunner, mine_greedy_failures_ponr
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1093,6 +1105,16 @@ class TestWebBackendAndApi(unittest.TestCase):
                     web_backend.PID_PATH,
                     web_backend.PERF_LOG_PATH,
                 ) = orig_paths
+
+
+    def test_module_restart_command_uses_dash_m(self) -> None:
+        from unittest.mock import patch
+
+        args = web_api.argparse.Namespace(host="127.0.0.1", port=8000, force_cpu=True, allow_gpu=False)
+        with patch.object(sys, "argv", [str(PROJECT_ROOT / "snake_lab" / "__main__.py")]):
+            cmd = web_api.backend_process_command(args)
+        self.assertEqual(cmd[:3], [sys.executable, "-m", "snake_lab"])
+        self.assertIn("--force-cpu", cmd)
 
 
 if __name__ == "__main__":

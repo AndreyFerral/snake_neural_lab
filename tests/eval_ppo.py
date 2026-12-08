@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend_config import (
+from snake_lab.config import (
     DANGER_START_IDX,
     DIRECTIONS,
     FOOD_REACHABLE_IDX,
@@ -39,8 +39,8 @@ from backend_config import (
     TAIL_BLOCKED_START_IDX,
     hunger_budget_for,
 )
-from ppo_agent import PPOAgent, ParallelPPORunner
-from snake_env import SnakeEnv, relative_to_absolute
+from snake_lab.ppo import PPOAgent, ParallelPPORunner
+from snake_lab.env import SnakeEnv, relative_to_absolute
 
 
 def _set_seed(seed: int) -> None:

@@ -5,7 +5,8 @@
     [switch]$AllowGpu,
     [switch]$NoBrowser,
     [switch]$Detached,
-    [switch]$Restart
+    [switch]$Restart,
+    [switch]$CreateShortcutOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,18 +18,18 @@ function Find-ProjectRoot {
     param([string]$StartDir)
     $current = Resolve-Path $StartDir
     while ($current.Drive) {
-        if (Test-Path (Join-Path $current "web_backend.py")) {
+        if ((Test-Path (Join-Path $current "snake_lab\backend.py")) -and (Test-Path (Join-Path $current "snake_lab\__main__.py"))) {
             return $current.ToString()
         }
         $parent = Split-Path $current -Parent
         if ($parent -eq $current) { break }
         $current = $parent
     }
-    throw "Could not find web_backend.py in any parent directory of $StartDir"
+    throw "Could not find snake_lab\backend.py in any parent directory of $StartDir"
 }
 
 $ProjectRoot = Find-ProjectRoot -StartDir $scriptDir
-$BackendScript = Join-Path $ProjectRoot "web_backend.py"
+$BackendModuleEntry = Join-Path $ProjectRoot "snake_lab\__main__.py"
 $RuntimeDir = Join-Path $ProjectRoot ".runtime"
 $PidFile = Join-Path $RuntimeDir "web_backend.pid"
 $RestartFlagFile = Join-Path $RuntimeDir "restart_requested.flag"
@@ -71,14 +72,13 @@ function Test-BackendHealthy {
 
 function Get-PythonLaunch {
     param(
-        [string]$ScriptPath,
         [string]$BackendHost,
         [int]$BackendPort,
         [bool]$UseForceCpu,
         [bool]$UseAllowGpu,
         [bool]$OpenBrowser = $false
     )
-    $arguments = @($ScriptPath, "--host", $BackendHost, "--port", "$BackendPort")
+    $arguments = @("-m", "snake_lab", "--host", $BackendHost, "--port", "$BackendPort")
     if ($UseForceCpu) { $arguments += "--force-cpu" }
     if ($UseAllowGpu) { $arguments += "--allow-gpu" }
     if ($OpenBrowser) { $arguments += "--open-browser" }
@@ -157,9 +157,58 @@ function Stop-BackendFromPidFile { param([string]$Path)
     return $true
 }
 
+function Ensure-RootShortcut {
+    param([string]$RootDir)
+    $shortcutPath = Join-Path $RootDir "Запустить Snake Web.lnk"
+    $targetPath = Join-Path $PSHOME "powershell.exe"
+    $scriptPath = Join-Path $RootDir "start_web.ps1"
+    $argsStr = "-NoExit -ExecutionPolicy Bypass -File `"$scriptPath`""
+    $iconFile = Join-Path $RootDir "frontend\snake.ico"
+    $iconLoc = if (Test-Path $iconFile) { "${iconFile},0" } else { "" }
+
+    $shell = $null
+    $shortcut = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $needsSave = $true
+        if (Test-Path $shortcutPath) {
+            $existing = $shell.CreateShortcut($shortcutPath)
+            if (
+                $existing.TargetPath -eq $targetPath -and
+                $existing.Arguments -eq $argsStr -and
+                $existing.WorkingDirectory -eq $RootDir -and
+                (-not $iconLoc -or $existing.IconLocation -eq $iconLoc)
+            ) {
+                $needsSave = $false
+            }
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($existing)
+        }
+        if ($needsSave) {
+            $shortcut = $shell.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath = $targetPath
+            $shortcut.Arguments = $argsStr
+            $shortcut.WorkingDirectory = $RootDir
+            if ($iconLoc) {
+                $shortcut.IconLocation = $iconLoc
+            }
+            $shortcut.Save()
+        }
+    } catch {
+        Write-Warning "Could not create root shortcut: $_"
+    } finally {
+        if ($shortcut) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) } catch {} }
+        if ($shell) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } catch {} }
+    }
+}
+
 # ---- Основная логика ----
-if (-not (Test-Path $BackendScript)) {
-    throw "Backend script not found: $BackendScript"
+if (-not (Test-Path $BackendModuleEntry)) {
+    throw "Backend package entry not found: $BackendModuleEntry"
+}
+
+Ensure-RootShortcut -RootDir $ProjectRoot
+if ($CreateShortcutOnly) {
+    return
 }
 
 if ($Restart -and (Test-BackendHealthy -TargetUrl $HealthUrl)) {
@@ -183,7 +232,7 @@ elseif (Test-BackendHealthy -TargetUrl $HealthUrl) {
     return
 }
 
-$launch = Get-PythonLaunch -ScriptPath $BackendScript -BackendHost $BackendHost -BackendPort $Port -UseForceCpu $ForceCpu.IsPresent -UseAllowGpu $AllowGpu.IsPresent
+$launch = Get-PythonLaunch -BackendHost $BackendHost -BackendPort $Port -UseForceCpu $ForceCpu.IsPresent -UseAllowGpu $AllowGpu.IsPresent
 Write-Host "Starting backend: $($launch.FilePath) $($launch.Arguments -join ' ')"
 
 if ($Detached) {
@@ -210,7 +259,7 @@ try {
         if (Test-Path $RestartFlagFile) { Remove-Item -LiteralPath $RestartFlagFile -Force -ErrorAction SilentlyContinue }
         $openNow = (-not $NoBrowser) -and $isFirstLaunch
         $isFirstLaunch = $false
-        $runLaunch = Get-PythonLaunch -ScriptPath $BackendScript -BackendHost $BackendHost -BackendPort $Port -UseForceCpu $ForceCpu.IsPresent -UseAllowGpu $AllowGpu.IsPresent -OpenBrowser $openNow
+        $runLaunch = Get-PythonLaunch -BackendHost $BackendHost -BackendPort $Port -UseForceCpu $ForceCpu.IsPresent -UseAllowGpu $AllowGpu.IsPresent -OpenBrowser $openNow
         $env:SNAKE_RESTART_IN_PARENT = "1"
         & $runLaunch.FilePath @($runLaunch.Arguments)
         $exitCode = $LASTEXITCODE

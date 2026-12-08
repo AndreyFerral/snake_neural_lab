@@ -8,7 +8,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from backend_config import (
+from .config import (
     APPLE_STEP_START_IDX,
     CPU_BATCH_SIZE,
     DANGER_START_IDX,
@@ -26,7 +26,7 @@ from backend_config import (
     TAIL_CLOSE_START_IDX,
     TAIL_LOSS_PENALTY,
 )
-from networks import QNetwork
+from .networks import QNetwork
 
 def move_optimizer_state(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
     for state in optimizer.state.values():

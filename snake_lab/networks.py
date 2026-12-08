@@ -7,7 +7,7 @@ import torch.nn.functional as F
 _IS_ROCM_HIP = bool(getattr(torch.version, "hip", None))
 if _IS_ROCM_HIP:
     os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "0")
-from backend_config import (
+from .config import (
     HIDDEN_LAYER_1,
     HIDDEN_LAYER_2,
     GLOBAL_SIGNAL_LABELS,
@@ -356,8 +356,31 @@ class ResBlock2d(nn.Module):
         return F.relu(x + out)
 
 
+def _mingru_parallel_scan(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    h0: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Точный O(log L) associative scan h_t = a_t * h_{t-1} + b_t для MinGRU."""
+    seq_len = int(a.shape[0])
+    b0 = a[0] * h0.squeeze(0) + b[0]
+    if seq_len == 1:
+        out = b0.unsqueeze(0)
+        return out, out.clone()
+    a_cur = torch.cat((torch.zeros_like(a[:1]), a[1:]), dim=0)
+    b_cur = torch.cat((b0.unsqueeze(0), b[1:]), dim=0)
+    stride = 1
+    while stride < seq_len:
+        a_next = a_cur[stride:] * a_cur[:-stride]
+        b_next = a_cur[stride:] * b_cur[:-stride] + b_cur[stride:]
+        a_cur = torch.cat((a_cur[:stride], a_next), dim=0)
+        b_cur = torch.cat((b_cur[:stride], b_next), dim=0)
+        stride *= 2
+    return b_cur, b_cur[-1:].clone()
+
+
 class PPORecurrentResNet(nn.Module):
-    """Gen-2 чистый 1-step Actor-Critic: ResNet CNN (channels_last) + LayerNorm/SiLU + residual GRU."""
+    """Gen-2 чистый 1-step Actor-Critic: ResNet CNN (channels_last) + LayerNorm/SiLU + residual MinGRU."""
 
     def __init__(
         self,
@@ -422,7 +445,7 @@ class PPORecurrentResNet(nn.Module):
             nn.LayerNorm(self.gru_dim),
             nn.SiLU(),
         )
-        self.gru = nn.GRU(self.gru_dim, self.gru_dim, num_layers=1, batch_first=False)
+        self.min_gru_proj = nn.Linear(self.gru_dim, 2 * self.gru_dim)
 
         head_mid = max(32, self.gru_dim // 2)
         self.hidden2_size = head_mid
@@ -443,11 +466,7 @@ class PPORecurrentResNet(nn.Module):
         _ortho_init(self.down2[0], gain=1.41421356237)
         _ortho_init(self.map_proj[0], gain=0.5)
         _ortho_init(self.fuse[0], gain=1.0)
-        for name, param in self.gru.named_parameters():
-            if "weight" in name:
-                nn.init.orthogonal_(param, gain=1.0)
-            elif "bias" in name:
-                nn.init.zeros_(param)
+        _ortho_init(self.min_gru_proj, gain=1.0)
         _ortho_init(self.actor[0], gain=1.41421356237)
         _ortho_init(self.actor[2], gain=0.01)
         _ortho_init(self.critic[0], gain=1.41421356237)
@@ -499,46 +518,17 @@ class PPORecurrentResNet(nn.Module):
                 ego_map = ego_map.to(device=target_device, dtype=target_dtype, memory_format=torch.channels_last)
         return signals, ego_map
 
-    def _gru_step_fast(self, fused: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Одношаговое обновление GRU без MIOpen RNN (безопасно и быстро на ROCm/HIP)."""
-        hx = h.squeeze(0)
-        gi = F.linear(fused, self.gru.weight_ih_l0, self.gru.bias_ih_l0)
-        gh = F.linear(hx, self.gru.weight_hh_l0, self.gru.bias_hh_l0)
-        i_r, i_i, i_n = gi.chunk(3, 1)
-        h_r, h_i, h_n = gh.chunk(3, 1)
-        r = torch.sigmoid(i_r + h_r)
-        z = torch.sigmoid(i_i + h_i)
-        n = torch.tanh(i_n + r * h_n)
-        hx_next = n + z * (hx - n)
-        return hx_next.unsqueeze(0), hx_next.unsqueeze(0)
+    def _min_gru_gates(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        zh = self.min_gru_proj(x)
+        z_logits, cand_raw = zh.chunk(2, dim=-1)
+        return torch.sigmoid(z_logits), torch.tanh(cand_raw)
 
-    def _gru_seq_fast(
-        self,
-        fused_tb: torch.Tensor,
-        h: torch.Tensor,
-        prev_dones_tb: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Последовательный BPTT GRU с единой проекцией входа и маской эпизодов без синхронизаций GPU."""
-        t_len, bsz, dim = int(fused_tb.shape[0]), int(fused_tb.shape[1]), int(fused_tb.shape[2])
-        w_ih, b_ih = self.gru.weight_ih_l0, self.gru.bias_ih_l0
-        w_hh, b_hh = self.gru.weight_hh_l0, self.gru.bias_hh_l0
-        gi_all = F.linear(fused_tb.reshape(t_len * bsz, dim), w_ih, b_ih).view(t_len, bsz, 3 * dim)
+    def _min_gru_step(self, fused: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Одношаговое обновление MinGRU без hidden-to-hidden матрицы."""
         hx = h.squeeze(0)
-        outs: list[torch.Tensor] = []
-        keep_mask = (1.0 - prev_dones_tb).unsqueeze(-1) if prev_dones_tb is not None else None
-        for t in range(t_len):
-            if keep_mask is not None:
-                hx = hx * keep_mask[t]
-            gi = gi_all[t]
-            gh = F.linear(hx, w_hh, b_hh)
-            i_r, i_i, i_n = gi.chunk(3, 1)
-            h_r, h_i, h_n = gh.chunk(3, 1)
-            r = torch.sigmoid(i_r + h_r)
-            z = torch.sigmoid(i_i + h_i)
-            n = torch.tanh(i_n + r * h_n)
-            hx = n + z * (hx - n)
-            outs.append(hx)
-        return torch.stack(outs, dim=0), hx.unsqueeze(0)
+        z, cand = self._min_gru_gates(fused)
+        hx_next = (1.0 - z) * hx + z * cand
+        return hx_next.unsqueeze(0), hx_next.unsqueeze(0)
 
     def _apply_gru_seq(
         self,
@@ -547,33 +537,21 @@ class PPORecurrentResNet(nn.Module):
         prev_dones_tb: torch.Tensor | None,
         has_done: bool | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        t_len, bsz = int(fused_tb.shape[0]), int(fused_tb.shape[1])
+        t_len, bsz, dim = int(fused_tb.shape[0]), int(fused_tb.shape[1]), int(fused_tb.shape[2])
+        z, cand = self._min_gru_gates(fused_tb.reshape(t_len * bsz, dim))
+        z = z.reshape(t_len, bsz, dim)
+        cand = cand.reshape(t_len, bsz, dim)
+        a = 1.0 - z
         no_done = (
             prev_dones_tb is None
             or has_done is False
             or (has_done is None and not bool(prev_dones_tb.any().item()))
         )
-        use_cudnn = not (_IS_ROCM_HIP and fused_tb.is_cuda)
-        if _IS_ROCM_HIP and fused_tb.is_cuda and self.gru.num_layers == 1 and not self.gru.bidirectional and not no_done:
-            return self._gru_seq_fast(fused_tb, h, prev_dones_tb)
-        with torch.backends.cudnn.flags(enabled=use_cudnn):
-            if no_done:
-                return self.gru(fused_tb, h)
+        if not no_done:
             assert prev_dones_tb is not None
-            reset_ts = torch.nonzero(prev_dones_tb.any(dim=1), as_tuple=False).flatten().tolist()
-            outs: list[torch.Tensor] = []
-            cur_t = 0
-            for rt in reset_ts:
-                if rt > cur_t:
-                    seg_out, h = self.gru(fused_tb[cur_t:rt], h)
-                    outs.append(seg_out)
-                mask = (1.0 - prev_dones_tb[rt]).view(1, bsz, 1)
-                h = h * mask
-                cur_t = rt
-            if cur_t < t_len:
-                seg_out, h = self.gru(fused_tb[cur_t:t_len], h)
-                outs.append(seg_out)
-            return torch.cat(outs, dim=0), h
+            a = a * (1.0 - prev_dones_tb).to(dtype=a.dtype).unsqueeze(-1)
+        b = z * cand
+        return _mingru_parallel_scan(a, b, h)
 
     def forward_step(
         self,
@@ -581,19 +559,12 @@ class PPORecurrentResNet(nn.Module):
         map_nchw: torch.Tensor,
         h: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Одношаговый батч-инференс: sig (B, 46), map_nchw (B, C, H, W), h (1, B, G)."""
+        """Одношаговый батч-инференс: sig (B, sig_dim), map_nchw (B, C, H, W), h (1, B, G)."""
         bsz = int(sig.shape[0])
         if h is None:
             h = torch.zeros(1, bsz, self.gru_dim, dtype=sig.dtype, device=sig.device)
         fused = self._fuse_batch(sig, map_nchw)
-        if _IS_ROCM_HIP and fused.is_cuda:
-            if self.gru.num_layers == 1 and not self.gru.bidirectional:
-                gru_out, h_next = self._gru_step_fast(fused, h)
-            else:
-                with torch.backends.cudnn.flags(enabled=False):
-                    gru_out, h_next = self.gru(fused.unsqueeze(0), h)
-        else:
-            gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        gru_out, h_next = self._min_gru_step(fused, h)
         feat = gru_out.squeeze(0) + fused
         logits = self.actor(feat)
         values = self.critic(feat).squeeze(-1)
@@ -608,7 +579,7 @@ class PPORecurrentResNet(nn.Module):
         *,
         has_done: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Последовательный BPTT через C++ GRU с маскированием скрытого состояния на границах эпизодов."""
+        """Последовательный BPTT через MinGRU associative scan с маскированием эпизодов."""
         T, B = int(sig_tb.shape[0]), int(sig_tb.shape[1])
         if h0 is None:
             h = torch.zeros(1, B, self.gru_dim, dtype=sig_tb.dtype, device=sig_tb.device)
@@ -678,7 +649,7 @@ class PPORecurrentResNet(nn.Module):
             h = h.to(device=sig_t.device, dtype=sig_t.dtype)
         map_feat = self.map_proj(self._conv_encode(map_t))
         fused = self.fuse(torch.cat([sig_t, map_feat], dim=-1))
-        gru_out, h_next = self.gru(fused.unsqueeze(0), h)
+        gru_out, h_next = self._min_gru_step(fused, h)
         feat = gru_out.squeeze(0) + fused
         actor_h2 = F.silu(self.actor[0](feat))
         logits = self.actor[2](actor_h2)

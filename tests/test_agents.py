@@ -10,7 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend_config import (
+from snake_lab.config import (
     APPLE_REWARD,
     APPLE_STEP_START_IDX,
     DANGER_START_IDX,
@@ -25,14 +25,14 @@ from backend_config import (
     TAIL_LOSS_PENALTY,
     build_ppo_signal_labels,
 )
-from dqn_agent import (
+from snake_lab.dqn import (
     DQNAgent,
     apply_step_risk_shaping,
     compute_dqn_priority_scale,
     evaluate_pre_step_risks,
     filter_dqn_random_action,
 )
-from ppo_agent import (
+from snake_lab.ppo import (
     PPOAgent,
     PPO_POLISH_ENT_START,
     PPO_POLISH_LR_START,
@@ -42,7 +42,7 @@ from ppo_agent import (
     compute_ppo_v2_shaped_reward,
     format_multiboard_summary,
 )
-from snake_env import SnakeEnv
+from snake_lab.env import SnakeEnv
 
 
 class TestAgents(unittest.TestCase):
@@ -142,7 +142,8 @@ class TestAgents(unittest.TestCase):
         self.assertEqual(snap["hidden2"].shape[0], agent.online_net.hidden2_size)
 
         ckpt = agent.export_checkpoint()
-        self.assertEqual(ckpt["arch"], "PPO-v2-GRU")
+        self.assertEqual(ckpt["arch"], "PPO-v2-MinGRU")
+        self.assertEqual(agent.param_count(), 86264)
         restored = PPOAgent(device=torch.device("cpu"), num_envs=2, rollout_steps=8)
         restored.import_checkpoint(ckpt)
         self.assertEqual(restored.total_updates, agent.total_updates)
@@ -467,6 +468,34 @@ class TestAgents(unittest.TestCase):
         self.assertLess(float((seq_l - torch.stack(step_ls)).abs().max()), 1e-5)
         self.assertLess(float((seq_v - torch.stack(step_vs)).abs().max()), 1e-5)
         self.assertLess(float((seq_h - h_cur).abs().max()), 1e-5)
+
+        # Verify fast NHWC sequence path + associative scan backward parity vs step loop
+        net_step = type(net)(resblocks=net.resblocks, gru_dim=net.gru_dim)
+        net_step.load_state_dict(net.state_dict())
+        net.zero_grad(set_to_none=True)
+        net_step.zero_grad(set_to_none=True)
+        sig_ml = sig_tb.transpose(0, 1).contiguous()
+        map_ml_nhwc = map_tb.transpose(0, 1).permute(0, 1, 3, 4, 2).contiguous()
+        fast_l, fast_v, fast_h = net._forward_seq_nhwc_ml_to_lm(sig_ml, map_ml_nhwc, h0.clone(), prev_dones, has_done=True)
+        self.assertLess(float((fast_l - seq_l).detach().abs().max()), 1e-5)
+        self.assertLess(float((fast_v - seq_v).detach().abs().max()), 1e-5)
+        self.assertLess(float((fast_h - seq_h).detach().abs().max()), 1e-5)
+        (fast_l.square().mean() + fast_v.square().mean() + 0.1 * fast_h.square().mean()).backward()
+
+        h_step = h0.clone()
+        st_ls, st_vs = [], []
+        for t in range(T):
+            h_step = h_step * (1.0 - prev_dones[t]).view(1, B, 1)
+            lt, vt, h_step = net_step.forward_step(sig_tb[t], map_tb[t], h_step)
+            st_ls.append(lt)
+            st_vs.append(vt)
+        (torch.stack(st_ls).square().mean() + torch.stack(st_vs).square().mean() + 0.1 * h_step.square().mean()).backward()
+        max_gdiff = max(
+            float((p1.grad - p2.grad).abs().max().item())
+            for p1, p2 in zip(net.parameters(), net_step.parameters())
+            if p1.grad is not None and p2.grad is not None
+        )
+        self.assertLess(max_gdiff, 1e-5)
 
         # 2. 2A-v1 suicidal tb=1 apple shaping vs victory bonus
         r_tb_apple, _ = compute_ppo_v2_shaped_reward(

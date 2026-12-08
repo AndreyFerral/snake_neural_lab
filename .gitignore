@@ -25,6 +25,7 @@ ENV/
 *.sln
 *.swp
 
-# OS generated files
+# OS generated files & local Windows shortcuts
 .DS_Store
 Thumbs.db
+*.lnk

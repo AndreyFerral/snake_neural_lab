@@ -9,7 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend_config import (
+from snake_lab.config import (
     ALL_PPO_FEATURE_LABELS,
     APPLE_REWARD,
     DEATH_PENALTY,
@@ -20,7 +20,7 @@ from backend_config import (
     PPO_SIGNAL_LABELS,
     build_ppo_signal_labels,
 )
-from snake_env import SnakeEnv, relative_to_absolute
+from snake_lab.env import SnakeEnv, relative_to_absolute
 
 
 class TestSnakeEnv(unittest.TestCase):
@@ -231,7 +231,7 @@ class TestSnakeEnv(unittest.TestCase):
 
     def test_numba_bfs_fused_consistency_across_boards(self) -> None:
         import random as _rnd
-        from snake_bfs_numba import NUMBA_AVAILABLE
+        from snake_lab.bfs_numba import NUMBA_AVAILABLE
 
         self.assertTrue(NUMBA_AVAILABLE)
         _rnd.seed(12345)
@@ -323,7 +323,7 @@ class TestSnakeEnv(unittest.TestCase):
 
     def test_batch_ppo_v2_matches_single_env_signals(self) -> None:
         import torch
-        from ppo_agent import PPOAgent, ParallelPPORunner
+        from snake_lab.ppo import PPOAgent, ParallelPPORunner
 
         agent = PPOAgent(device=torch.device("cpu"))
         runner = ParallelPPORunner(4, 10, board_sizes=(10, 10, 15, 15), replay_env_count=0)
@@ -342,7 +342,7 @@ class TestSnakeEnv(unittest.TestCase):
             self.assertTrue(np.allclose(states[idx], single, atol=1e-5))
 
     def test_ppo_candidate_feature_pool_and_split_invariants(self) -> None:
-        from snake_bfs_numba import PPO_FEATURE_POOL_SIZE
+        from snake_lab.bfs_numba import PPO_FEATURE_POOL_SIZE
 
         self.assertEqual(len(ALL_PPO_FEATURE_LABELS), 74)
         self.assertEqual(PPO_FEATURE_POOL_SIZE, 74)
@@ -429,7 +429,7 @@ class TestSnakeEnv(unittest.TestCase):
 
         # 2. Custom schema extraction matches between single-env and Numba batch kernel
         import torch
-        from ppo_agent import PPOAgent, ParallelPPORunner
+        from snake_lab.ppo import PPOAgent, ParallelPPORunner
 
         custom_labels = build_ppo_signal_labels(
             base_labels=PPO_LEGACY_SIGNAL_LABELS,
@@ -454,8 +454,8 @@ class TestSnakeEnv(unittest.TestCase):
         self.assertTrue(np.allclose(b_states[0], env.get_ppo_signals(signal_labels=custom_labels), atol=1e-5))
 
         # 3. Precomputed Numba tdist agrees exactly with _evaluate_ppo_pre_step_risks
-        from dqn_agent import evaluate_pre_step_risks
-        from ppo_agent import _evaluate_ppo_pre_step_risks
+        from snake_lab.dqn import evaluate_pre_step_risks
+        from snake_lab.ppo import _evaluate_ppo_pre_step_risks
 
         risks_arr = c_runner._batch_risk_states
         tds = c_runner._batch_tail_dists
@@ -471,7 +471,7 @@ class TestSnakeEnv(unittest.TestCase):
         from collections import deque
         import random
         import torch
-        from ppo_agent import PPOAgent, ParallelPPORunner
+        from snake_lab.ppo import PPOAgent, ParallelPPORunner
 
         # 1. _would_hit_self normal vs doubled tail + O(1) recent_heads eviction
         env = SnakeEnv(board_size=10, rng=random.Random(17))
@@ -589,7 +589,7 @@ class TestSnakeEnv(unittest.TestCase):
         if tests_dir not in sys.path:
             sys.path.insert(0, tests_dir)
         import eval_ppo
-        from ppo_agent import PPOAgent, PPO_EMA_MIN_UPDATES
+        from snake_lab.ppo import PPOAgent, PPO_EMA_MIN_UPDATES
 
         torch.manual_seed(123)
         agent = PPOAgent(num_envs=4, gru_dim=32)
@@ -628,7 +628,7 @@ class TestSnakeEnv(unittest.TestCase):
     def test_normalize_torch_device_and_runner_h_states(self) -> None:
         from unittest.mock import patch
         import torch
-        from ppo_agent import PPOAgent, ParallelPPORunner, _normalize_torch_device
+        from snake_lab.ppo import PPOAgent, ParallelPPORunner, _normalize_torch_device
 
         self.assertEqual(_normalize_torch_device(None), torch.device("cpu"))
         self.assertEqual(_normalize_torch_device("cpu"), torch.device("cpu"))
@@ -682,7 +682,7 @@ class TestSnakeEnv(unittest.TestCase):
 
     def test_ppo_showcase_snapshot_and_failure_replay_prev_action(self) -> None:
         import torch
-        from ppo_agent import PPOAgent, ParallelPPORunner, mine_greedy_failures_ponr
+        from snake_lab.ppo import PPOAgent, ParallelPPORunner, mine_greedy_failures_ponr
 
         torch.manual_seed(99)
         agent = PPOAgent(num_envs=4, gru_dim=32, device="cpu")

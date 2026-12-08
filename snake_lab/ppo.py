@@ -16,7 +16,7 @@ from torch.distributions import Categorical
 if getattr(torch.version, "hip", None):
     os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "0")
 
-from backend_config import (
+from .config import (
     DANGER_START_IDX,
     ENDGAME_IDX,
     ENDGAME_MERGE_BONUS,
@@ -50,13 +50,13 @@ from backend_config import (
     hunger_budget_for,
     ppo_feature_indices,
 )
-from dqn_agent import (
+from .dqn import (
     apply_step_risk_shaping,
     load_matching_state,
     move_optimizer_state,
 )
-from networks import PPORecurrentResNet
-from snake_bfs_numba import (
+from .networks import PPORecurrentResNet
+from .bfs_numba import (
     NUMBA_AVAILABLE,
     compute_batch_ppo_spec_rhgrid_numba,
     compute_batch_ppo_spec_rhgrid_parallel_numba,
@@ -64,7 +64,7 @@ from snake_bfs_numba import (
     compute_batch_ppo_spec_with_tdist_parallel_numba,
     numba_get_num_threads,
 )
-from snake_env import SnakeEnv, relative_to_absolute
+from .env import SnakeEnv, relative_to_absolute
 
 PPO_NUM_ENVS = 32
 PPO_ROLLOUT_STEPS = 64
@@ -268,7 +268,7 @@ def _normalize_torch_device(device: torch.device | None) -> torch.device:
 
 
 class PPOAgent:
-    """Gen-2 PPO-v2-GRU агент (1-step ResNet + GRU память + двухфазное обучение с автополировкой)."""
+    """Gen-2 PPO-v2-MinGRU агент (1-step ResNet + параллельная MinGRU память + автополировка)."""
 
     def __init__(
         self,
@@ -1596,7 +1596,7 @@ class PPOAgent:
         else:
             opt_state = {}
         payload: dict[str, object] = {
-            "arch": "PPO-v2-GRU",
+            "arch": "PPO-v2-MinGRU",
             "map_size": int(self.map_size),
             "map_channels": int(self.map_channels),
             "base_ch": int(self.conv1_channels),

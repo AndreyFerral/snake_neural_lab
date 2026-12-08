@@ -6,11 +6,17 @@
 
 - **ОС / шелл:** Windows, PowerShell 5.1 (не использовать `&&` — разделять команды через `;` или `; if ($?) { ... }`).
 - **Python:**
-  - Основное окружение и веб-бэкенд: `E:\Code\Projects\snake_neural_lab\venv\Scripts\python.exe` (Python 3.12, `torch` CPU, `numpy`, `numba`; `include-system-site-packages = true` подключён ради глобального `tensorflow` для `Zmey-smart`).
-  - Оффлайн GPU A/B-прогоны (нативно на Windows, без WSL2): `E:\Code\Projects\snake_neural_lab\venv_rocm\Scripts\python.exe` (`torch 2.9.1+rocm7.2.1`, `RX 9070 XT`, `numba`, для свёрток задаётся `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM=0`). Оптимальная схема для 4 веток сразу на `Ryzen 5 5600 + RX 9070 XT`: гибрид **`2 GPU (threads=2)` + `2 CPU (threads=3)`** с явным `numba.set_num_threads(...)`.
+  - Основное окружение и веб-бэкенд: `.\venv\Scripts\python.exe` (Python 3.12, `torch` CPU, `numpy`, `numba`, зависимости в `requirements.txt`; `include-system-site-packages = true` подключён ради глобального `tensorflow` для `Zmey-smart`).
+  - Оффлайн GPU A/B-прогоны (опционально, нативно на Windows без WSL2): `.\venv_rocm\Scripts\python.exe` (`torch 2.9.1+rocm7.2.1`, `RX 9070 XT`, `numba`, для свёрток задаётся `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM=0`). При удалении `venv_rocm/` легко переустанавливается одной командой:
+    ```powershell
+    py -3.12 -m venv --system-site-packages venv_rocm
+    .\venv_rocm\Scripts\python.exe -m pip install https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm-7.2.1.tar.gz https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl numba==0.68.1
+    ```
+    Оптимальная схема для 4 веток сразу на `Ryzen 5 5600 + RX 9070 XT`: гибрид **`2 GPU (threads=2)` + `2 CPU (threads=3)`** с явным `numba.set_num_threads(...)`.
+- **Веб-бэкенд (точка входа):** `python -m snake_lab`, `.\start_web.bat` или `.\start_web.ps1` (при запуске создаёт/обновляет локальный `.lnk`-ярлык в корне, игнорируемый через `*.lnk`); сервер и статика разделены на `snake_lab/` (Python-пакет) и `frontend/` (HTML/CSS/JS).
 - **Юнит-тесты:**
   ```powershell
-  E:\Code\Projects\snake_neural_lab\venv\Scripts\python.exe -m unittest discover -s tests -v
+  .\venv\Scripts\python.exe -m unittest discover -s tests -v
   ```
 - **Стенды оценки:** `tests/eval_ppo.py` и `tests/eval_dqn.py` (не начинаются на `test`, поэтому `unittest discover` их не запускает). При однопоточном eval выставлять `torch.set_num_threads(1)`.
 
@@ -18,16 +24,16 @@
 
 1. **PPO — строго чистая 1-step политика:**
    - Запрещены lookahead, tree search, MCTS, A*, предрасчитанные гамильтоновы циклы и внешние планировщики.
-   - Запрещено расширять эгоцентрическое окно зрения (`19×19`) «на всё поле» для больших карт — модель обязана оставаться универсальной на картах `10×10..35×35`. Актуальная схема PPO (`A1b_comp_full`) использует `48` входных сигналов (`PPO_SIGNAL_LABELS`) + эго-карту `19×19×6`.
+   - Запрещено расширять эгоцентрическое окно зрения (`19×19`) «на всё поле» для больших карт — модель обязана оставаться универсальной на картах `10×10..35×35`. Актуальная схема PPO (`A1b_comp_full`) использует `48` входных сигналов (`PPO_SIGNAL_LABELS`) + эго-карту `19×19×6` и `PPORecurrentResNet` на `MinGRU(96)` (`86 264` параметров).
 2. **Неприкосновенные зоны:**
-   - **`smart_agent.py`** — не редактировать (ограничение в заголовке файла).
-   - **`GLOBAL_SIGNAL_LABELS` (34 сигнала) и `dqn_agent.py`** — не менять и не ломать при доработке PPO. Все PPO-специфичные сигналы добавляются только через `PPO_CANDIDATE_SIGNAL_LABELS` / `PPO_EXTRA_SIGNAL_LABELS` / `PPO_SIGNAL_LABELS` в `backend_config.py`.
+   - **`snake_lab/smart.py`** — не редактировать (ограничение в заголовке файла).
+   - **`GLOBAL_SIGNAL_LABELS` (34 сигнала) и `snake_lab/dqn.py`** — не менять и не ломать при доработке PPO. Все PPO-специфичные сигналы добавляются только через `PPO_CANDIDATE_SIGNAL_LABELS` / `PPO_EXTRA_SIGNAL_LABELS` / `PPO_SIGNAL_LABELS` в `snake_lab/config.py`.
    - **`.runtime/snake_ppo.pt` и `.runtime/snake_dqn.pt`** — никогда не перезаписывать во время экспериментов и A/B-бенчмарков. Открывать только на чтение; временные веса хранить в scratch-директории.
 3. **Совместимость чекпоинтов (`arch_signature`):**
-   - `ARCH_SIGNATURE` и `PPO_ARCH_SIGNATURE` в `web_backend.py` автоматически строятся из числа сигналов и размеров слоёв. Любое изменение этих параметров делает существующие `.pt`-файлы несовместимыми — заранее предупреждать пользователя.
+   - `ARCH_SIGNATURE` и `PPO_ARCH_SIGNATURE` в `snake_lab/backend.py` автоматически строятся из числа сигналов, рекуррентного типа (`mingru96`) и размеров слоёв. Любое изменение этих параметров делает существующие `.pt`-файлы несовместимыми — заранее предупреждать пользователя.
 4. **Единый движок BFS:**
-   - Геометрические сигналы (`34` базовых + полный пул PPO-признаков) и `19×19×6` эго-карта вычисляются в одном месте — `snake_bfs_numba.py` (вызывается из `snake_env.py`). Не создавать дублирующие Python-копии BFS.
-5. **Потокобезопасность `web_backend.py`:**
+   - Геометрические сигналы (`34` базовых + полный пул PPO-признаков) и `19×19×6` эго-карта вычисляются в одном месте — `snake_lab/bfs_numba.py` (вызывается из `snake_lab/env.py`). Не создавать дублирующие Python-копии BFS.
+5. **Потокобезопасность `snake_lab/backend.py`:**
    - Фоновый воркер PPO (`_ppo_training_loop`) работает под `ppo_worker_lock`. Любые команды, меняющие агента, размер карты, `ppo_multiboard`, режим или сбрасывающие состояние, обязаны выполняться внутри `with self._pause_ppo_worker():`.
    - Граф сети для PPO и showcase-змейка читают неблокирующую копию `agent.inference_net` под `agent._inference_lock` (без захвата `agent_lock`).
    - В режиме **Мульти-поле** завершённые фоновые эпизоды со второстепенных карт обновляют только `board_best_scores[ep_board]` и `best_fill_by_board[ep_board]`, но не попадают в `best_score`, `history`, `episode_counter` и `record_full_episode` активной карты.
@@ -35,9 +41,9 @@
 ## 3. Протокол добавления нового датчика (Feature)
 
 Если требуется добавить новый входной сигнал, синхронно обновить 4 места:
-1. `backend_config.py` — зарегистрировать имя в `PPO_EXTRA_SIGNAL_LABELS` / `PPO_CANDIDATE_SIGNAL_LABELS` (или `GLOBAL_SIGNAL_LABELS`, если для обоих) и короткую метку в `SIGNAL_LABELS`.
-2. `snake_bfs_numba.py` и/или `snake_env.py` — рассчитать признак.
-3. `app_config.js` и `snake_renderers.js` — добавить короткую метку (`formatSignalLabel`), описание и привязать в `rawGroups` визуального графа сети.
+1. `snake_lab/config.py` — зарегистрировать имя в `PPO_EXTRA_SIGNAL_LABELS` / `PPO_CANDIDATE_SIGNAL_LABELS` (или `GLOBAL_SIGNAL_LABELS`, если для обоих) и короткую метку в `SIGNAL_LABELS`.
+2. `snake_lab/bfs_numba.py` и/или `snake_lab/env.py` — рассчитать признак.
+3. `frontend/config.js` и `frontend/renderers.js` — добавить короткую метку (`formatSignalLabel`), описание и привязать в `rawGroups` визуального графа сети.
 4. `tests/test_snake_env.py` — проверить форму вектора, конечность значений и инварианты.
 
 ## 4. Научный протокол A/B-проверок и архив отклонённых идей

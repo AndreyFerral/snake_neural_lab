@@ -1,0 +1,11 @@
+# Core dependencies for Snake Neural Lab (DQN, PPO, Numba BFS, Web UI)
+torch>=2.1
+numpy>=2.0
+numba>=0.60
+
+# Recommended for fast JSON serialization in HTTP API & stats storage
+orjson>=3.9
+
+# Optional: only required for Zmey-smart (.h5) model inference
+# tensorflow>=2.16
+# h5py>=3.10

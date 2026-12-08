@@ -5,7 +5,7 @@ import random
 from typing import Any, Deque, Literal, Sequence, TypedDict
 import numpy as np
 
-from backend_config import (
+from .config import (
     APPLE_REWARD,
     STARTUP_BOARD_SIZE,
     DIRECTIONS,
@@ -16,7 +16,7 @@ from backend_config import (
     hunger_budget_for,
     ppo_feature_indices,
 )
-from snake_bfs_numba import (
+from .bfs_numba import (
     PPO_FEATURE_POOL_SIZE,
     _EMPTY_TAIL_TRACK,
     compute_signals_and_ego_numba,
@@ -528,15 +528,15 @@ class SnakeEnv:
         
         1. Определение константы:
            Любой новый штраф или награда (например, TAIL_LOSS_PENALTY = 0.50) ДОЛЖНЫ быть объявлены 
-           как централизованная константа в `backend_config.py` рядом с остальными наградами.
+           как централизованная константа в `snake_lab/config.py` рядом с остальными наградами.
            
         2. Регистрация в UI:
-           Добавьте описание и значение в PENALTY_CATALOG или REWARD_CATALOG в `backend_config.py`, 
+           Добавьте описание и значение в PENALTY_CATALOG или REWARD_CATALOG в `snake_lab/config.py`, 
            используя созданную константу, чтобы интерфейс (Лог лидера, правила) отображал её автоматически.
            
         3. Импорт и Применение в Агентах:
-           Импортируйте константу из `backend_config.py` в модули агентов/раннеров (например,
-           в `web_backend.py` для DQN или в `ppo_agent.py` для PPO).
+           Импортируйте константу из `snake_lab/config.py` в модули агентов/раннеров (например,
+           в `snake_lab/backend.py` для DQN или в `snake_lab/ppo.py` для PPO).
            
         4. Расчет рисков:
            Оцените состояние ДО вызова step() с помощью аналитических методов среды:

@@ -12,8 +12,8 @@ try:
 except ImportError:
     orjson = None  # type: ignore[assignment]
 
-from backend_config import BOARD_SIZES, DECISION_STATS_WINDOW, HISTORY_LIMIT, PERF_LOG_MAX_BYTES
-from telemetry import DEATH_TO_SYMBOL, SYMBOL_TO_DEATH
+from .config import BOARD_SIZES, DECISION_STATS_WINDOW, HISTORY_LIMIT, PERF_LOG_MAX_BYTES
+from .telemetry import DEATH_TO_SYMBOL, SYMBOL_TO_DEATH
 
 AUX_STATS_SCHEMA_VERSION = 2
 

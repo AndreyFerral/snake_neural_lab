@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 import numpy as np
 
-from backend_config import (
+from .config import (
     APPLE_REWARD,
     AVERAGE_SCORE_WINDOW_RATIO,
     DEATH_PENALTY,

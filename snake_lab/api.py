@@ -24,10 +24,11 @@ except ImportError:
     def json_encode(data: Any) -> bytes:
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
-from backend_config import SLOW_API_MS
+from .config import SLOW_API_MS
 
-STATIC_ROOT = Path(__file__).resolve().parent
-RUNTIME_DIR = STATIC_ROOT / ".runtime"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STATIC_ROOT = PROJECT_ROOT / "frontend"
+RUNTIME_DIR = PROJECT_ROOT / ".runtime"
 PID_PATH = RUNTIME_DIR / ".web_backend.pid"
 
 _STATIC_CONTENT_TYPES: dict[str, str] = {
@@ -232,7 +233,7 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
                 return
             
             if parsed.path == "/api/debug_log":
-                log_path = STATIC_ROOT / ".runtime" / "debug_log.jsonl"
+                log_path = RUNTIME_DIR / "debug_log.jsonl"
                 if log_path.is_file():
                     encoded = log_path.read_text(encoding="utf-8").encode("utf-8")
                     self.send_response_only(HTTPStatus.OK)
@@ -322,7 +323,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def backend_process_command(args: argparse.Namespace) -> list[str]:
-    command = [sys.executable, str(Path(sys.argv[0]).resolve()), "--host", str(args.host), "--port", str(args.port)]
+    entry = Path(sys.argv[0]).resolve()
+    if entry.name == "__main__.py":
+        command = [sys.executable, "-m", "snake_lab"]
+    else:
+        command = [sys.executable, str(entry)]
+    command.extend(["--host", str(args.host), "--port", str(args.port)])
     if args.force_cpu:
         command.append("--force-cpu")
     if getattr(args, "allow_gpu", False):
@@ -360,9 +366,13 @@ def main(
     
     # Динамический импорт бэкенда
     if backend_class is None:
-        from web_backend import (
-            PID_PATH as b_pid, RUNTIME_DIR as b_run, STATIC_ROOT as b_static,
-            SnakeWebBackend, log_perf as b_log, reset_session_perf_log as b_reset
+        from .backend import (
+            PID_PATH as b_pid,
+            RUNTIME_DIR as b_run,
+            STATIC_ROOT as b_static,
+            SnakeWebBackend,
+            log_perf as b_log,
+            reset_session_perf_log as b_reset,
         )
         backend_class, static_root, runtime_dir = SnakeWebBackend, b_static, b_run
         pid_path, reset_perf_log_func, log_perf_func = b_pid, b_reset, b_log
