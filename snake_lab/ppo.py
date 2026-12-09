@@ -216,6 +216,8 @@ def compute_ppo_v2_shaped_reward(
     use_2a_v1_shaping: bool = False,
 ) -> tuple[float, list[str]]:
     """Формирует награду шага PPO-v2 (в фазе полировки 2A-v1 штрафует суицидальные tb=1 яблоки)."""
+    if done and reason != "victory":
+        return float(raw_reward), []
     if use_2a_v1_shaping:
         is_trans_tl, is_tc, tail_dist, is_trans_part = pre_step_risks
         pre_adj = (False, is_tc, tail_dist, bool(is_trans_part and not tb_conflict_partition))
@@ -434,6 +436,8 @@ class PPOAgent:
         self._board_adapt_boost: float = 0.0
         self._critic_warmup_updates: int = 0
         self._post_restore_cooldown: int = 0
+        self._policy_restore_gen: int = 0
+        self._rollout_tail_bias: float | None = None
 
         self._rb_cap: int = 0
         self._rb_num_envs: int = 0
@@ -500,10 +504,16 @@ class PPOAgent:
         frac = (fill - PPO_TAIL_BIAS_ANNEAL_START_FILL) / span
         return base * (1.0 - frac)
 
-    def _masked_policy_logits(self, logits: torch.Tensor, signals: torch.Tensor) -> torch.Tensor:
+    def _masked_policy_logits(
+        self,
+        logits: torch.Tensor,
+        signals: torch.Tensor,
+        *,
+        eff_bias_override: float | None = None,
+    ) -> torch.Tensor:
         valid_mask = valid_action_mask_from_signals(signals, danger_idx=self._danger_idx)
         adjusted = logits
-        eff_bias = self.effective_tail_bias()
+        eff_bias = self.effective_tail_bias() if eff_bias_override is None else float(eff_bias_override)
         tb_idx = self._tail_blocked_idx
         if eff_bias != 0.0 and tb_idx is not None and signals.shape[-1] > max(tb_idx):
             tail_blocked = _gather_triplet_torch(signals, tb_idx) > 0.5
@@ -643,6 +653,11 @@ class PPOAgent:
         self.reset_live_state()
         self.reset_showcase_state()
         self.best_fill_ratio = float(self.best_fill_by_board.get(bs, 0.0))
+        self.best_avg_score = (
+            max(0.0, self.best_fill_ratio * float(bs * bs) - 3.0)
+            if self.best_fill_ratio > 0.0
+            else 0.0
+        )
         if not self.polish_mode:
             self.ema_policy_state = None
             self.ema_updates = 0
@@ -972,15 +987,6 @@ class PPOAgent:
             was_random = False
         return action, probs[0].detach().cpu().numpy().astype(np.float32), was_random, greedy_action
 
-    def _fast_step_eval(
-        self,
-        sig_t: torch.Tensor,
-        map_t: torch.Tensor,
-        h_in: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Использует кэшированный CUDA/HIP Graph на GPU для батч-инференса при статичной форме."""
-        net = self.online_net
-        bsz = int(sig_t.shape[0])
     def _get_step_cuda_graph(self, bsz: int) -> dict[str, Any] | None:
         """Возвращает или перехватывает CUDA/HIP Graph для статического батч-шага на GPU."""
         net = self.online_net
@@ -1126,7 +1132,12 @@ class PPOAgent:
         none_valid = ~valid.any(axis=1, keepdims=True)
         valid = np.where(none_valid, True, valid)
 
-        eff_bias = self.effective_tail_bias()
+        if training:
+            if self._rb_ptr == 0 or self._rollout_tail_bias is None:
+                self._rollout_tail_bias = self.effective_tail_bias()
+            eff_bias = self._rollout_tail_bias
+        else:
+            eff_bias = self.effective_tail_bias()
         adjusted = logits_np
         if eff_bias != 0.0:
             if self._tail_blocked_idx is not None and states.shape[1] > max(self._tail_blocked_idx):
@@ -1238,6 +1249,7 @@ class PPOAgent:
 
     def clear_rollout(self) -> None:
         self._rb_ptr = 0
+        self._rollout_tail_bias = None
 
     def store_rollout_step(
         self,
@@ -1362,6 +1374,7 @@ class PPOAgent:
         cur_ent = self._current_ent_coef()
         cur_clip = self._current_clip_coef()
         cur_tkl = self._current_target_kl()
+        rollout_bias = self._rollout_tail_bias if self._rollout_tail_bias is not None else self.effective_tail_bias()
         for pg in self.optimizer.param_groups:
             pg["lr"] = cur_lr
 
@@ -1412,7 +1425,9 @@ class PPOAgent:
                     map_mb = c_map_nhwc[idx].transpose(0, 1).contiguous().permute(0, 1, 4, 2, 3)
                     logits_seq, vals_seq, _ = self.online_net.forward_seq(sig_mb, map_mb, h0_mb, pdone_mb)
 
-                masked_logits = self._masked_policy_logits(logits_seq, sig_mb)
+                masked_logits = self._masked_policy_logits(
+                    logits_seq, sig_mb, eff_bias_override=rollout_bias
+                )
 
                 flat_logits = masked_logits.reshape(L * m, -1)
                 log_probs_all = F.log_softmax(flat_logits, dim=-1)
@@ -1474,6 +1489,7 @@ class PPOAgent:
         val_acc = float(val_t.item()) if updates_in_opt > 0 else 0.0
 
         self._rb_ptr = 0
+        self._rollout_tail_bias = None
         if updates_in_opt == 0:
             return None
 
@@ -1528,12 +1544,15 @@ class PPOAgent:
         self.sync_inference_net()
         self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self._current_lr(), eps=1e-5)
         self.clear_rollout()
+        self.reset_live_state()
+        self.reset_showcase_state()
         self._recent_episode_scores.clear()
         self._recent_fill_ratios.clear()
         self._last_recent_avg_fill = self.best_fill_ratio
         self._episodes_since_best_check = 0
         self._degradation_streak = 0
         self.restores_from_best += 1
+        self._policy_restore_gen += 1
         return True
 
     def move_to_device(self, device: torch.device) -> None:
@@ -1712,10 +1731,34 @@ class PPOAgent:
             self.ema_updates = 0
         self._recent_episode_scores.clear()
         self._recent_fill_ratios.clear()
+        self._secondary_fill_windows.clear()
+        self._last_recent_avg_fill = 0.0
+        self.last_value = 0.0
         self._episodes_since_best_check = 0
         self._degradation_streak = 0
         self._board_adapt_boost = 0.0
         self._critic_warmup_updates = 0
+        self._post_restore_cooldown = 0
+        self._policy_restore_gen += 1
+        raw_labels = payload.get("signal_labels")
+        if isinstance(raw_labels, (list, tuple)) and len(raw_labels) == self.global_signal_count:
+            self.signal_labels = tuple(str(name) for name in raw_labels)
+            self._label_to_idx = {name: i for i, name in enumerate(self.signal_labels)}
+            self._danger_idx = _resolve_triplet_indices(
+                self._label_to_idx, ("danger_forward", "danger_left", "danger_right")
+            )
+            self._tail_blocked_idx = _resolve_triplet_indices(
+                self._label_to_idx, ("tail_blocked_forward", "tail_blocked_left", "tail_blocked_right")
+            )
+            self._prev_act_idx = _resolve_triplet_indices(
+                self._label_to_idx, ("prev_act_forward", "prev_act_left", "prev_act_right")
+            )
+            self._hunger_critical_idx = self._label_to_idx.get("hunger_critical")
+            self._hunger_ratio_idx = self._label_to_idx.get("hunger_ratio")
+            if all(name in PPO_FEATURE_ID_BY_NAME for name in self.signal_labels):
+                self.feature_ids_array = np.asarray(ppo_feature_indices(self.signal_labels), dtype=np.int32)
+            else:
+                self.feature_ids_array = None
         self.reset_live_state()
         self.reset_showcase_state()
         self.clear_rollout()
@@ -1886,6 +1929,7 @@ class ParallelPPORunner:
         self._polish_mining_initialized = False
         self._next_polish_mine_upd = 0
         self._polish_sweep_idx = 0
+        self._seen_restore_gen = -1
 
         self._batch_states: np.ndarray | None = None
         self._batch_risk_states: np.ndarray | None = None
@@ -1974,6 +2018,7 @@ class ParallelPPORunner:
         self.prev_dones.fill(1.0)
         self.h_states.zero_()
         self._polish_mining_initialized = False
+        self._seen_restore_gen = -1
 
         self.failure_buffers_by_board = {
             bs: deque(maxlen=self.failure_buffer_maxlen) for bs in unique_boards
@@ -2504,10 +2549,22 @@ class ParallelPPORunner:
         return True
 
     def step_alive(self, agent: PPOAgent, *, should_abort: Callable[[], bool] | None = None) -> list[dict[str, Any]]:
+        cur_restore_gen = int(getattr(agent, "_policy_restore_gen", 0))
+        if self._seen_restore_gen >= 0 and cur_restore_gen != self._seen_restore_gen:
+            self.h_states.zero_()
+            self.prev_dones.fill(1.0)
+        self._seen_restore_gen = cur_restore_gen
+
         if agent.polish_mode and not self._polish_mining_initialized:
+            if self._polish_sweep_idx == 0 and int(getattr(agent, "polish_updates", 0)) > 0:
+                self._polish_sweep_idx = int(agent.polish_updates) // max(1, int(PPO_POLISH_MINE_INTERVAL))
             suppress = {bs for bs in (10, 15) if bs in self.failure_buffers_by_board}
             if suppress:
                 self.suppress_stochastic_boards = suppress
+                for bs in suppress:
+                    self.failure_buffers_by_board[bs].clear()
+                    if bs in self.endgame_buffers_by_board:
+                        self.endgame_buffers_by_board[bs].clear()
                 if not self._run_polish_mining(agent, should_abort=should_abort):
                     return []
                 for idx in range(self.num_envs):
@@ -2760,6 +2817,7 @@ def mine_greedy_failures_ponr(
     py_state = random.getstate()
     np_state = np.random.get_state()
     th_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     t0 = time.perf_counter()
     try:
         random.seed(mine_seed)
@@ -2778,7 +2836,11 @@ def mine_greedy_failures_ponr(
         net = agent.inference_net if agent.ema_active else agent.online_net
         target_dev = next(net.parameters()).device
         local_runner.h_states = local_runner.h_states.to(target_dev)
-        net.eval()
+        if net is agent.inference_net:
+            with agent._inference_lock:
+                net.eval()
+        else:
+            net.eval()
 
         last_eat_snap: list[dict[str, object]] = [
             getattr(env, "export_fast_snapshot", env.export_state)() for env in local_runner.envs
@@ -2894,3 +2956,5 @@ def mine_greedy_failures_ponr(
         random.setstate(py_state)
         np.random.set_state(np_state)
         torch.set_rng_state(th_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)

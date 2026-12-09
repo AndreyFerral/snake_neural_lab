@@ -585,7 +585,7 @@ class SnakeEnv:
             0 <= next_head[0] < self.board_size and 0 <= next_head[1] < self.board_size
         )
         hunger_limit = hunger_budget_for(self.score, self.board_size)
-        if self.steps_without_food > hunger_limit:
+        if not will_eat and self.steps_without_food > hunger_limit:
             self.done = True
             reward = -DEATH_PENALTY
             reason = "starvation"
@@ -947,35 +947,9 @@ class SnakeEnv:
         return path_found
 
     def _is_tail_close_after_relative_action(self, relative_action: int) -> float:
-        absolute_direction = relative_to_absolute(self.direction, relative_action)
-        next_head = self._next_head_for_direction(absolute_direction)
-        
-        # Наказываем, если следующая клетка головы — это текущий хвост ИЛИ лежит на недавних следах хвоста
-        if next_head != self.snake[-1] and next_head not in self.tail_track:
+        if not (0 <= relative_action <= 2):
             return 0.0
-            
-        path = self._shortest_path_to_tail()
-        if not path or len(path) >= 3:
-            return 0.0
-            
-        head = self.snake[0]
-        p_1 = path[0]
-        dx = p_1[0] - head[0]
-        dy = p_1[1] - head[1]
-        path_direction = DIRECTIONS.index((dx, dy))
-        
-        if absolute_direction == path_direction:
-            # Не штрафуем, если нет безопасных альтернатив (вынужденный ход для выживания)
-            alternatives = [a for a in (0, 1, 2) if a != relative_action]
-            has_safe_alternative = False
-            for alt_act in alternatives:
-                if self._danger_for_relative_action(alt_act) < 0.5:
-                    has_safe_alternative = True
-                    break
-            if not has_safe_alternative:
-                return 0.0
-            return 1.0
-        return 0.0
+        return float(self.get_extra_signals()[18 + relative_action])
 
 
 

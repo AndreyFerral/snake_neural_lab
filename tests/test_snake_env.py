@@ -724,6 +724,91 @@ class TestSnakeEnv(unittest.TestCase):
         self.assertEqual(mine_res["episodes"], 2)
         self.assertFalse(mine_res["aborted"])
 
+    def test_bugfix_regressions_bfs_ego_fast_ok_starvation_and_tail_close(self) -> None:
+        from collections import deque
+        from snake_lab.config import hunger_budget_for
+
+        ppo_idx = {name: i for i, name in enumerate(PPO_SIGNAL_LABELS)}
+        pool_idx = {name: i for i, name in enumerate(ALL_PPO_FEATURE_LABELS)}
+
+        # 1. Bug #1 (all_empty_reachable): head surrounded by body/walls (0 empty neighbors),
+        #    while isolated empty cells {(4,3), (4,4)} form 1 component -> ego ch3 (reachable) must be 0 there!
+        env1 = SnakeEnv(board_size=5)
+        env1.reset(return_obs=False)
+        body1 = [
+            (0, 0), (1, 0), (2, 0), (3, 0), (4, 0),
+            (4, 1), (4, 2), (3, 2), (3, 1), (2, 1), (1, 1),
+            (0, 1), (0, 2), (1, 2), (2, 2), (2, 3), (3, 3),
+            (3, 4), (2, 4), (1, 4), (0, 4), (0, 3), (1, 3),
+        ]
+        env1.snake = body1
+        env1.direction = 1  # RIGHT
+        env1.food = (4, 4)
+        env1.score = len(body1) - 3
+        env1._clear_observation_cache()
+        sig1 = env1.get_extra_signals()
+        ego1 = env1.get_egocentric_map()
+        self.assertEqual(float(sig1[GLOBAL_SIGNAL_LABELS.index("food_reachable")]), 0.0)
+        self.assertEqual(float(ego1[3].sum()), 0.0)
+        center = PPO_MAP_SIZE // 2
+        # Facing RIGHT (dir=1): food at (4,4) -> dx=4 (fwd=4 -> row=center-4), dy=4 (rgt=4 -> col=center+4)
+        self.assertEqual(float(ego1[2, center - 4, center + 4]), 1.0)
+        self.assertEqual(float(ego1[3, center - 4, center + 4]), 0.0)
+
+        # 2. Bug #2 (fast_ok): stepping onto tail when new tail has 0 empty neighbors (touches only new head)
+        #    must yield tail_comp_ratio = 1 / free_cells, tail_food_same_comp = 0.0, tail_parity_imbal = 0.0
+        env2 = SnakeEnv(board_size=10)
+        env2.reset(return_obs=False)
+        env2.snake = [
+            (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (6, 8), (7, 8),
+            (7, 9), (6, 9), (5, 9), (4, 9), (3, 9), (2, 9), (1, 9), (0, 9), (0, 8),
+        ]
+        env2.direction = 3  # LEFT -> forward is (0, 8) == tail; new tail is (0, 9) walled in corner!
+        env2.food = (1, 1)
+        env2.score = len(env2.snake) - 3
+        env2._clear_observation_cache()
+        pool2 = env2.get_ppo_feature_pool()
+        free2 = 100 - len(env2.snake)
+        self.assertEqual(float(pool2[pool_idx["tail_blocked_forward"]]), 0.0)
+        self.assertAlmostEqual(float(pool2[pool_idx["tail_comp_ratio_forward"]]), 1.0 / float(free2), places=5)
+        self.assertEqual(float(pool2[pool_idx["tail_food_same_comp_forward"]]), 0.0)
+        self.assertEqual(float(pool2[pool_idx["tail_parity_imbal_forward"]]), 0.0)
+        self.assertAlmostEqual(float(pool2[pool_idx["largest_comp_ratio_forward"]]), 1.0, places=5)
+
+        # 3. Bug #4 (starvation on apple): stepping onto apple at steps_without_food == hunger_limit eats it!
+        env3 = SnakeEnv(board_size=10)
+        env3.reset(return_obs=False)
+        env3.snake = [(5, 5), (4, 5), (3, 5)]
+        env3.direction = 1
+        env3.food = (6, 5)
+        env3.score = 0
+        h_lim = int(hunger_budget_for(0, 10))
+        env3.steps_without_food = h_lim
+        _, rew3, done3, info3 = env3.step(1, return_obs=False)
+        self.assertFalse(done3)
+        self.assertEqual(info3["reason"], "apple")
+        self.assertEqual(rew3, APPLE_REWARD)
+        self.assertEqual(env3.score, 1)
+        self.assertEqual(env3.steps_without_food, 0)
+
+        # 4. Bug #5 (tail_close tie symmetry & env helper parity):
+        #    head=(3,3) facing UP (dir=0), tail=(4,2) (dist=2 via BOTH (3,2) [forward] and (4,3) [right]),
+        #    left=(2,3) is safe & tb=0 alternative, and both (3,2) and (4,3) are in tail_track -> BOTH get tc=1.0!
+        env4 = SnakeEnv(board_size=8)
+        env4.reset(return_obs=False)
+        env4.snake = [(3, 3), (3, 4), (4, 4), (5, 4), (5, 3), (5, 2), (4, 2)]
+        env4.direction = 0  # UP: fwd=(3,2), left=(2,3), right=(4,3)
+        env4.food = (0, 0)
+        env4.tail_track = deque([(3, 2), (4, 3)], maxlen=4)
+        env4._clear_observation_cache()
+        sig4 = env4.get_extra_signals()
+        tc_base = GLOBAL_SIGNAL_LABELS.index("tail_close_forward")
+        self.assertEqual(float(sig4[tc_base + 0]), 1.0)  # forward
+        self.assertEqual(float(sig4[tc_base + 1]), 0.0)  # left (safe alt)
+        self.assertEqual(float(sig4[tc_base + 2]), 1.0)  # right (tied shortest path!)
+        for a in (0, 1, 2):
+            self.assertEqual(env4._is_tail_close_after_relative_action(a), float(sig4[tc_base + a]))
+
 
 if __name__ == "__main__":
     unittest.main()

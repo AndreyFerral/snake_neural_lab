@@ -61,6 +61,7 @@ def _win_timer_end(enabled: bool) -> None:
 from .config import (
     AGENT_KINDS,
     BOARD_SIZES,
+    DANGER_START_IDX,
     DEATH_REASON_ORDER,
     DECISION_STATS_WINDOW,
     DEFAULT_SPEED_PRESET,
@@ -68,12 +69,15 @@ from .config import (
     ENDGAME_IDX,
     ENDGAME_MERGE_BONUS,
     ENDGAME_SPLIT_PENALTY,
+    FOOD_REACHABLE_IDX,
     GLOBAL_SIGNAL_LABELS,
     HIDDEN_LAYER_1,
     HIDDEN_LAYER_2,
     HISTORY_LIMIT,
+    HUNGER_CRITICAL_IDX,
     MODEL_ACTION_LABELS,
     NETWORK_INPUT_ADAPTER_MODE,
+    PARTITION_START_IDX,
     POCKET_MERGE_START_IDX,
     POCKET_SPLIT_START_IDX,
     PPO_CNN_RESBLOCKS,
@@ -96,6 +100,7 @@ from .config import (
     STARTUP_BOARD_SIZE,
     REASON_LABELS,
     SIGNAL_LABELS,
+    TAIL_BLOCKED_START_IDX,
     TERMINAL_REASONS,
     coerce_speed_preset,
     get_speed_preset,
@@ -110,7 +115,13 @@ from .dqn import (
     evaluate_pre_step_risks,
     filter_dqn_random_action,
 )
-from .ppo import PPOAgent, ParallelPPORunner, build_multiboard_layout, format_multiboard_summary
+from .ppo import (
+    PPOAgent,
+    ParallelPPORunner,
+    build_multiboard_layout,
+    compute_ppo_v2_shaped_reward,
+    format_multiboard_summary,
+)
 from .storage import (
     checkpoint_filename_for_slug,
     checkpoint_path_for_agent as _checkpoint_path_for_agent,
@@ -769,7 +780,10 @@ class SnakeWebBackend:
             return False
         stats_payload = stats_models.get(self._active_aux_stats_key())
         if isinstance(stats_payload, dict):
-            self._load_aux_stats_payload(stats_payload)
+            self._load_aux_stats_payload(
+                stats_payload,
+                checkpoint_loaded=(self.mode == "ai" and self.agent_kind == "ppo"),
+            )
             return True
         return False
 
@@ -965,10 +979,10 @@ class SnakeWebBackend:
                 )
 
             did_update = isinstance(agent_ref, PPOAgent) and int(agent_ref.total_updates) > prev_updates
+            new_best_policy = False
             if completed or did_update:
                 with self.lock:
                     if self.agent is agent_ref and self.training_runner is runner_ref:
-                        new_best_policy = False
                         active_board = int(self.game.board_size)
                         for item in completed:
                             ep_board = int(item.get("board_size", active_board))
@@ -1013,35 +1027,61 @@ class SnakeWebBackend:
         h_ratio = float(self.game.steps_without_food) / max(
             1.0, float(safe_hunger_budget_for(self.game.score, self.game.board_size))
         )
-        act, probs, _, greedy = self.agent.select_showcase_action(
+        act, probs, was_random, greedy = self.agent.select_showcase_action(
             state, ego_map=ego_map, hunger_ratio=h_ratio, risk_sig=risk_state
         )
 
         pre_step_snapshot = self._build_recent_step_snapshot(
             absolute_direction=relative_to_absolute(self.game.direction, act),
             action=act,
-            action_random=False,
+            action_random=bool(was_random),
             greedy_action=greedy,
             action_scores=probs,
         )
         pre_step_risks = evaluate_pre_step_risks(self.game, risk_state, act)
         is_endgame = float(risk_state[ENDGAME_IDX]) > 0.5
+        is_hunger_critical = float(risk_state[HUNGER_CRITICAL_IDX]) > 0.5
         is_pocket_split = float(risk_state[POCKET_SPLIT_START_IDX + act]) > 0.5
         is_pocket_merge = float(risk_state[POCKET_MERGE_START_IDX + act]) > 0.5
+        food_reachable = float(risk_state[FOOD_REACHABLE_IDX]) > 0.5
+        old_food_dist = abs(self.game.snake[0][0] - self.game.food[0]) + abs(self.game.snake[0][1] - self.game.food[1])
+
+        d0 = float(risk_state[DANGER_START_IDX]) < 0.5
+        d1 = float(risk_state[DANGER_START_IDX + 1]) < 0.5
+        d2 = float(risk_state[DANGER_START_IDX + 2]) < 0.5
+        tb0 = float(risk_state[TAIL_BLOCKED_START_IDX]) < 0.5
+        tb1 = float(risk_state[TAIL_BLOCKED_START_IDX + 1]) < 0.5
+        tb2 = float(risk_state[TAIL_BLOCKED_START_IDX + 2]) < 0.5
+        p0 = float(risk_state[PARTITION_START_IDX]) < 0.5
+        p1 = float(risk_state[PARTITION_START_IDX + 1]) < 0.5
+        p2 = float(risk_state[PARTITION_START_IDX + 2]) < 0.5
+        has_tb0_alt = (d0 and tb0) or (d1 and tb1) or (d2 and tb2)
+        next_tb = float(risk_state[TAIL_BLOCKED_START_IDX + act]) > 0.5
+        voluntary_tb = next_tb and has_tb0_alt
+        tb_conflict_partition = (not next_tb) and (
+            not ((d0 and tb0 and p0) or (d1 and tb1 and p1) or (d2 and tb2 and p2))
+        )
 
         abs_dir = relative_to_absolute(self.game.direction, act)
         _, reward, done, info = self.game.step(abs_dir, return_obs=False)
         reason = str(info["reason"])
-        shaped_reward, extra_penalties = apply_step_risk_shaping(
-            reward,
+        new_food_dist = abs(self.game.snake[0][0] - self.game.food[0]) + abs(self.game.snake[0][1] - self.game.food[1])
+        shaped_reward, extra_penalties = compute_ppo_v2_shaped_reward(
+            float(reward),
             reason,
             len(self.game.snake),
             pre_step_risks,
             is_endgame=is_endgame,
             is_pocket_split=is_pocket_split,
             is_pocket_merge=is_pocket_merge,
-            endgame_split_penalty=ENDGAME_SPLIT_PENALTY,
-            endgame_merge_bonus=ENDGAME_MERGE_BONUS,
+            is_hunger_critical=is_hunger_critical,
+            food_reachable=food_reachable,
+            old_food_dist=old_food_dist,
+            new_food_dist=new_food_dist,
+            done=done,
+            voluntary_tb=voluntary_tb,
+            tb_conflict_partition=tb_conflict_partition,
+            use_2a_v1_shaping=bool(self.agent.polish_mode),
         )
         all_penalties = [str(item) for item in info.get("penalty_reasons", [])] + extra_penalties
         step_num = int(info.get("steps", self.game.step_count))
@@ -1055,7 +1095,7 @@ class SnakeWebBackend:
 
         self.last_q_values = probs
         self.last_action = act
-        self.last_action_random = False
+        self.last_action_random = bool(was_random)
         self.last_greedy_action = greedy
         self.last_reason = reason
         self.live_reward = float(shaped_reward)
@@ -1674,9 +1714,19 @@ class SnakeWebBackend:
             payload["bf"] = round(raw_best_fitness, 3)
         return payload
 
-    def _load_agent_state_payload(self, payload: dict[str, Any] | None) -> None:
+    def _load_agent_state_payload(
+        self,
+        payload: dict[str, Any] | None,
+        *,
+        checkpoint_loaded: bool = False,
+    ) -> None:
         payload = payload if isinstance(payload, dict) else {}
         if self.agent_kind == "ppo":
+            if checkpoint_loaded:
+                # Чекпоинт .pt — источник истины для total_updates, best_fill_ratio, best_avg_score и лоссов;
+                # из JSON восстанавливаем только UI-метрику last_value, которой нет в .pt.
+                self.agent.last_value = float(payload.get("v", getattr(self.agent, "last_value", 0.0)))
+                return
             self.agent.total_updates = int(payload.get("u", getattr(self.agent, "total_updates", 0)))
             self.agent.last_loss = float(payload.get("l", getattr(self.agent, "last_loss", 0.0)))
             self.agent.last_policy_loss = float(payload.get("pl", getattr(self.agent, "last_policy_loss", 0.0)))
@@ -1748,10 +1798,15 @@ class SnakeWebBackend:
                 packed_stats["ev"] = fresh_ev
         return packed_stats
 
-    def _unpack_aux_stats(self, payload: dict[str, Any] | None) -> None:
+    def _unpack_aux_stats(
+        self,
+        payload: dict[str, Any] | None,
+        *,
+        checkpoint_loaded: bool = False,
+    ) -> None:
         if not isinstance(payload, dict):
             return
-        self._load_agent_state_payload(payload.get("ag"))
+        self._load_agent_state_payload(payload.get("ag"), checkpoint_loaded=checkpoint_loaded)
 
         self.episode_counter = int(payload.get("ep", 0))
         self.best_score = int(payload.get("bs", 0))
@@ -1842,8 +1897,13 @@ class SnakeWebBackend:
     def _aux_stats_payload(self) -> dict[str, Any]:
         return self._pack_aux_stats()
 
-    def _load_aux_stats_payload(self, payload: dict[str, Any] | None) -> None:
-        self._unpack_aux_stats(payload)
+    def _load_aux_stats_payload(
+        self,
+        payload: dict[str, Any] | None,
+        *,
+        checkpoint_loaded: bool = False,
+    ) -> None:
+        self._unpack_aux_stats(payload, checkpoint_loaded=checkpoint_loaded)
     # =========================================================================
 
     def _is_eval_entry_fresh(self, entry: dict[str, Any] | None) -> bool:
@@ -2140,7 +2200,7 @@ class SnakeWebBackend:
                     stats_payload = stats_models.get(model_stats_key(self.agent_kind))
             
             if isinstance(stats_payload, dict):
-                self._load_aux_stats_payload(stats_payload)
+                self._load_aux_stats_payload(stats_payload, checkpoint_loaded=True)
             else:
                 self._reset_aux_stats()
 
@@ -2262,7 +2322,7 @@ class SnakeWebBackend:
             if not isinstance(stats_payload, dict) and active_ckpt.name == default_checkpoint_name(self.agent_kind):
                 stats_payload = stats_models.get(model_stats_key(self.agent_kind))
         if isinstance(stats_payload, dict):
-            self._load_aux_stats_payload(stats_payload)
+            self._load_aux_stats_payload(stats_payload, checkpoint_loaded=loaded)
         else:
             self._reset_aux_stats()
 
@@ -2308,7 +2368,7 @@ class SnakeWebBackend:
             if not isinstance(stats_payload, dict) and ckpt_path.name == default_checkpoint_name(self.agent_kind):
                 stats_payload = stats_models.get(model_stats_key(self.agent_kind))
         if isinstance(stats_payload, dict):
-            self._load_aux_stats_payload(stats_payload)
+            self._load_aux_stats_payload(stats_payload, checkpoint_loaded=loaded)
         else:
             self._reset_aux_stats()
 
@@ -3293,6 +3353,7 @@ class SnakeWebBackend:
                 eval_kind = "ppo"
                 eval_agent = PPOAgent(
                     global_signal_count=self.agent.global_signal_count,
+                    signal_labels=self.agent.signal_labels,
                     device=torch.device("cpu"),
                     map_channels=self.agent.map_channels,
                     map_size=self.agent.map_size,
@@ -3391,17 +3452,21 @@ class SnakeWebBackend:
                         eval_runner.h_states[:, idx_t, :] = h_next
 
                     logits_np_batch = logits_t.detach().cpu().numpy().astype(np.float32)
+                    risk_batch = eval_runner._batch_risk_states
                     ep_finished_tick = False
                     for pos, i in enumerate(active_indices):
                         env = eval_runner.envs[i]
                         sig_np = states[i]
+                        risk_np = risk_batch[i] if risk_batch is not None else None
                         logits_np = logits_np_batch[pos]
-                        masked_np = eval_agent._masked_policy_logits_np(logits_np, sig_np)
+                        masked_np = eval_agent._masked_policy_logits_np(logits_np, sig_np, risk_sig=risk_np)
                         probs_np = eval_agent._softmax_np(masked_np)
                         h_ratio = float(env.steps_without_food) / max(
                             1.0, float(safe_hunger_budget_for(env.score, env.board_size))
                         )
-                        act, _, _ = eval_agent._pick_eval_action(probs_np, sig_np, masked_np, hunger_ratio=h_ratio)
+                        act, _, _ = eval_agent._pick_eval_action(
+                            probs_np, sig_np, masked_np, hunger_ratio=h_ratio, risk_sig=risk_np
+                        )
                         env.step(relative_to_absolute(env.direction, act), return_obs=False)
                         if env.done or env.step_count >= max_steps_cap:
                             completed_eps += 1

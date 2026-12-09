@@ -168,6 +168,7 @@ def _compute_signals_and_ego_core_numba(
     v_stamp = 1
     current_comps = 0
     visited_empty_cur = 0
+    visited_from_head = 0
 
     if snake_len == 1:
         food_reachable = 1.0
@@ -274,6 +275,7 @@ def _compute_signals_and_ego_core_numba(
         else:
             food_reachable = 1.0 if visited[food_idx] == v_stamp else 0.0
 
+        visited_from_head = visited_empty_cur
         if visited_empty_cur < total_empty_cur:
             for start in range(board_cells):
                 if blk[start] == 0 and visited[start] != v_stamp:
@@ -321,7 +323,7 @@ def _compute_signals_and_ego_core_numba(
         current_comps == 1
         and snake_len >= 2
         and total_empty_cur > 0
-        and visited_empty_cur == total_empty_cur
+        and visited_from_head == total_empty_cur
     )
 
     endgame = 1.0 if (float(snake_len) / float(board_cells)) >= 0.75 else 0.0
@@ -507,41 +509,76 @@ def _compute_signals_and_ego_core_numba(
                     if ar_v > 1.0:
                         ar_v = 1.0
                 pt_v = 0.0
-                if next_idx == tail_target_idx or blk[tail_target_idx] == 0:
-                    has_tail_path = True
+                tail_in_comp = False
+                tail_touches_next = False
+                if next_idx == tail_target_idx:
+                    tail_touches_next = True
+                    tail_in_comp = True
+                elif blk[tail_target_idx] == 0:
+                    tail_in_comp = True
                 else:
                     tt_x = tail_target_idx % n
                     tt_y = tail_target_idx // n
-                    has_tail_path = False
-                    if tt_y > 0 and (tail_target_idx - n == next_idx or blk[tail_target_idx - n] == 0):
-                        has_tail_path = True
-                    elif tt_x + 1 < n and (tail_target_idx + 1 == next_idx or blk[tail_target_idx + 1] == 0):
-                        has_tail_path = True
-                    elif tt_y + 1 < n and (tail_target_idx + n == next_idx or blk[tail_target_idx + n] == 0):
-                        has_tail_path = True
-                    elif tt_x > 0 and (tail_target_idx - 1 == next_idx or blk[tail_target_idx - 1] == 0):
-                        has_tail_path = True
+                    if tt_y > 0:
+                        nb_t = tail_target_idx - n
+                        if nb_t == next_idx:
+                            tail_touches_next = True
+                        elif blk[nb_t] == 0:
+                            tail_in_comp = True
+                    if tt_x + 1 < n:
+                        nb_t = tail_target_idx + 1
+                        if nb_t == next_idx:
+                            tail_touches_next = True
+                        elif blk[nb_t] == 0:
+                            tail_in_comp = True
+                    if tt_y + 1 < n:
+                        nb_t = tail_target_idx + n
+                        if nb_t == next_idx:
+                            tail_touches_next = True
+                        elif blk[nb_t] == 0:
+                            tail_in_comp = True
+                    if tt_x > 0:
+                        nb_t = tail_target_idx - 1
+                        if nb_t == next_idx:
+                            tail_touches_next = True
+                        elif blk[nb_t] == 0:
+                            tail_in_comp = True
+                has_tail_path = tail_in_comp or tail_touches_next
                 tb_v = 0.0 if has_tail_path else 1.0
                 ps_v = 0.0
                 pm_v = 0.0
                 lcr_v = ar_v
-                tcr_v = ar_v if has_tail_path else 0.0
-                tfsc_v = 1.0 if has_tail_path else 0.0
+                if not has_tail_path:
+                    tcr_v = 0.0
+                    tfsc_v = 0.0
+                else:
+                    if tail_in_comp:
+                        tcr_v = ar_v
+                    elif free_cells_ratio < 1:
+                        tcr_v = 1.0
+                    else:
+                        tcr_v = 1.0 / float(free_cells_ratio)
+                        if tcr_v > 1.0:
+                            tcr_v = 1.0
+                    tfsc_v = 1.0 if (will_eat or tail_in_comp) else 0.0
                 if want_cand:
-                    occ_even_after = occupied_no_tail_even
-                    if will_eat and saved_tail == 0 and ((tail_x + tail_y) & 1) == 0:
-                        occ_even_after += 1
-                    if ((nx + ny) & 1) == 0:
-                        occ_even_after += 1
-                    ev_t = total_board_even - occ_even_after
-                    tp_v = _tail_parity_imbal_numba(
-                        ev_t,
-                        empty_after,
-                        nx,
-                        ny,
-                        has_tail_path,
-                        free_cells_ratio,
-                    )
+                    if tail_in_comp:
+                        occ_even_after = occupied_no_tail_even
+                        if will_eat and saved_tail == 0 and ((tail_x + tail_y) & 1) == 0:
+                            occ_even_after += 1
+                        if ((nx + ny) & 1) == 0:
+                            occ_even_after += 1
+                        ev_t = total_board_even - occ_even_after
+                        tp_v = _tail_parity_imbal_numba(
+                            ev_t,
+                            empty_after,
+                            nx,
+                            ny,
+                            has_tail_path,
+                            free_cells_ratio,
+                        )
+                    else:
+                        tp_v = 0.0 if has_tail_path else 1.0
             else:
                 v_base = v_stamp
                 next_comps = 0
@@ -940,102 +977,90 @@ def _compute_signals_and_ego_core_numba(
             blk[tail_idx] = 0
 
         v_stamp += 1
-        visited[head_idx] = v_stamp
-        parent[head_idx] = -1
-        q_head = 0
-        q_tail = 1
-        queue[0] = head_idx
         found_t = False
-        while q_head < q_tail and not found_t:
-            curr = queue[q_head]
-            q_head += 1
-            cx = curr % n
-            cy = curr // n
-            for d_i in range(4):
-                if d_i == 0:
-                    if cy <= 0:
-                        continue
-                    nxt = curr - n
-                elif d_i == 1:
-                    if cx + 1 >= n:
-                        continue
-                    nxt = curr + 1
-                elif d_i == 2:
-                    if cy + 1 >= n:
-                        continue
-                    nxt = curr + n
-                else:
-                    if cx <= 0:
-                        continue
-                    nxt = curr - 1
-                if visited[nxt] != v_stamp and blk[nxt] == 0:
-                    visited[nxt] = v_stamp
-                    parent[nxt] = curr
-                    if nxt == tail_idx:
-                        found_t = True
-                        break
-                    queue[q_tail] = nxt
-                    q_tail += 1
+        plen = 0
+        if blk[tail_idx] == 0:
+            visited[tail_idx] = v_stamp
+            parent[tail_idx] = 0
+            q_head = 0
+            q_tail = 1
+            queue[0] = tail_idx
+            while q_head < q_tail and not found_t:
+                curr = queue[q_head]
+                q_head += 1
+                cur_d = parent[curr]
+                if cur_d >= 3:
+                    continue
+                cx = curr % n
+                cy = curr // n
+                for d_i in range(4):
+                    if d_i == 0:
+                        if cy <= 0:
+                            continue
+                        nxt = curr - n
+                    elif d_i == 1:
+                        if cx + 1 >= n:
+                            continue
+                        nxt = curr + 1
+                    elif d_i == 2:
+                        if cy + 1 >= n:
+                            continue
+                        nxt = curr + n
+                    else:
+                        if cx <= 0:
+                            continue
+                        nxt = curr - 1
+                    if visited[nxt] != v_stamp:
+                        if nxt == head_idx:
+                            visited[nxt] = v_stamp
+                            parent[nxt] = cur_d + 1
+                            plen = cur_d + 1
+                            found_t = True
+                            break
+                        elif blk[nxt] == 0:
+                            visited[nxt] = v_stamp
+                            parent[nxt] = cur_d + 1
+                            if cur_d + 1 < 3:
+                                queue[q_tail] = nxt
+                                q_tail += 1
 
         blk[head_idx] = saved_head_blk
         blk[tail_idx] = saved_tail_blk2
 
-        if found_t:
-            plen = 0
-            cur = tail_idx
-            first_step = -1
-            while cur != head_idx and cur != -1:
-                first_step = cur
-                cur = parent[cur]
-                plen += 1
-            if 0 < plen < 4 and first_step != -1:
-                p1x = first_step % n
-                p1y = first_step // n
-                pdx = p1x - head_x
-                pdy = p1y - head_y
-                if pdx == 0 and pdy == -1:
-                    path_dir = 0
-                elif pdx == 1 and pdy == 0:
-                    path_dir = 1
-                elif pdx == 0 and pdy == 1:
-                    path_dir = 2
-                else:
-                    path_dir = 3
-                tcs_val = (4.0 - float(plen)) / 3.0
-                if tcs_val > 1.0:
-                    tcs_val = 1.0
-                elif tcs_val < 0.0:
-                    tcs_val = 0.0
-                for act in range(3):
-                    if hit_tt[act] == 0:
-                        continue
-                    if act == 0:
-                        abs_dir = direction
-                    elif act == 1:
-                        abs_dir = (direction - 1) % 4
-                    else:
-                        abs_dir = (direction + 1) % 4
-                    if abs_dir == path_dir:
-                        has_safe_alt = False
-                        for alt in range(3):
-                            if alt != act and dng_arr[alt] == 0:
-                                alt_tb = tail_blocked_0 if alt == 0 else (tail_blocked_1 if alt == 1 else tail_blocked_2)
-                                if alt_tb < 0.5:
-                                    has_safe_alt = True
-                                    break
-                        if has_safe_alt:
-                            if act == 0:
-                                tcs_0 = tcs_val
-                                if plen < 3:
-                                    tc_0 = 1.0
-                            elif act == 1:
-                                tcs_1 = tcs_val
-                                if plen < 3:
-                                    tc_1 = 1.0
-                            else:
-                                tcs_2 = tcs_val
-                                if plen < 3:
-                                    tc_2 = 1.0
+        if found_t and 0 < plen < 4:
+            tcs_val = (4.0 - float(plen)) / 3.0
+            if tcs_val > 1.0:
+                tcs_val = 1.0
+            elif tcs_val < 0.0:
+                tcs_val = 0.0
+            target_nb_dist = plen - 1
+            for act in range(3):
+                if hit_tt[act] == 0:
+                    continue
+                nb_idx = int(nidx_arr[act])
+                if nb_idx < 0:
+                    continue
+                if visited[nb_idx] == v_stamp and parent[nb_idx] == target_nb_dist:
+                    has_safe_alt = False
+                    for alt in range(3):
+                        if alt != act and dng_arr[alt] == 0:
+                            alt_tb = tail_blocked_0 if alt == 0 else (tail_blocked_1 if alt == 1 else tail_blocked_2)
+                            if alt_tb < 0.5:
+                                has_safe_alt = True
+                                break
+                    if has_safe_alt:
+                        if act == 0:
+                            tcs_0 = tcs_val
+                            if plen < 3:
+                                tc_0 = 1.0
+                        elif act == 1:
+                            tcs_1 = tcs_val
+                            if plen < 3:
+                                tc_1 = 1.0
+                        else:
+                            tcs_2 = tcs_val
+                            if plen < 3:
+                                tc_2 = 1.0
 
     # Заполняем 34 выходных сигнала
     out_sig[0] = 1.0 if fwd > 0 else 0.0

@@ -1116,6 +1116,89 @@ class TestWebBackendAndApi(unittest.TestCase):
         self.assertEqual(cmd[:3], [sys.executable, "-m", "snake_lab"])
         self.assertIn("--force-cpu", cmd)
 
+    def test_ppo_checkpoint_stats_precedence_and_showcase_death_reward(self) -> None:
+        from snake_lab.config import DEATH_PENALTY
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig_paths = (
+                web_backend.RUNTIME_DIR,
+                web_backend.AUX_STATS_PATH,
+                web_backend.ACTIVE_CONTEXT_PATH,
+                web_backend.PID_PATH,
+                web_backend.PERF_LOG_PATH,
+            )
+            web_backend.RUNTIME_DIR = tmp
+            web_backend.AUX_STATS_PATH = tmp / "snake_model_stats.json"
+            web_backend.ACTIVE_CONTEXT_PATH = tmp / "active_context.json"
+            web_backend.PID_PATH = tmp / ".web_backend.pid"
+            web_backend.PERF_LOG_PATH = tmp / "backend_perf.log"
+
+            try:
+                ppo = PPOAgent(device=torch.device("cpu"))
+                ppo.total_updates = 5123
+                ppo.best_fill_ratio = 0.45
+                ppo.best_fill_by_board = {10: 0.45}
+                ppo.best_avg_score = 42.0
+                ckpt = ppo.export_checkpoint()
+                ckpt["arch_signature"] = web_backend.PPO_ARCH_SIGNATURE
+                torch.save(ckpt, tmp / "snake_ppo.pt")
+
+                # Write stale snake_model_stats.json with conflicting total_updates / best_fill_ratio
+                (tmp / "snake_model_stats.json").write_text(
+                    json.dumps({
+                        "v": 2,
+                        "models": {
+                            "snake_ppo": {
+                                "ep": 10,
+                                "bs": 50,
+                                "bbs": {"10": 50},
+                                "fit": -0.5,
+                                "mb": True,
+                                "ag": {"u": 99, "bas": 95.0, "bfr": 0.98, "v": 1.25},
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                (tmp / "active_context.json").write_text(
+                    json.dumps({"agent_kind": "ppo", "mode": "ai", "board_size": 10}),
+                    encoding="utf-8",
+                )
+
+                backend = web_backend.SnakeWebBackend(force_cpu=True)
+                try:
+                    assert isinstance(backend.agent, PPOAgent)
+                    # .pt checkpoint must win over stale stats.json for training state
+                    self.assertEqual(backend.agent.total_updates, 5123)
+                    self.assertAlmostEqual(backend.agent.best_fill_ratio, 0.45, places=4)
+                    self.assertAlmostEqual(backend.agent.best_avg_score, 42.0, places=3)
+                    self.assertEqual(backend.episode_counter, 10)
+
+                    # Showcase PPO death must produce exact -DEATH_PENALTY with no phantom risk penalties
+                    with backend.lock:
+                        backend.game.score = 12
+                        backend.game.snake = [(9, 0), (8, 0), (8, 1), (9, 1), (9, 2)]
+                        backend.game.direction = 1
+                        backend.game.food = (0, 9)
+                        backend.game._clear_observation_cache()
+                        backend._perform_ppo_showcase_step()
+                        self.assertAlmostEqual(backend.live_reward, -float(DEATH_PENALTY), places=4)
+                        self.assertNotIn("tail_loss", backend.last_penalty_reasons)
+                        self.assertNotIn("tail_close", backend.last_penalty_reasons)
+                        self.assertNotIn("partition", backend.last_penalty_reasons)
+                        self.assertNotIn("pocket_split", backend.last_penalty_reasons)
+                finally:
+                    backend.shutdown(fast=False)
+            finally:
+                (
+                    web_backend.RUNTIME_DIR,
+                    web_backend.AUX_STATS_PATH,
+                    web_backend.ACTIVE_CONTEXT_PATH,
+                    web_backend.PID_PATH,
+                    web_backend.PERF_LOG_PATH,
+                ) = orig_paths
+
 
 if __name__ == "__main__":
     unittest.main()

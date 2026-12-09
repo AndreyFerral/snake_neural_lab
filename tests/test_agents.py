@@ -535,6 +535,29 @@ class TestAgents(unittest.TestCase):
         )
         self.assertAlmostEqual(r_victory, float(APPLE_REWARD) + float(PPO_VICTORY_EXTRA_BONUS), places=5)
 
+        # 2b. Terminal death must NOT stack extra shaping penalties (tail_loss/partition/pocket_split) on top of -DEATH_PENALTY
+        for death_reason in ("wall_collision", "body_collision", "starvation"):
+            for use_2a in (False, True):
+                r_death, p_death = compute_ppo_v2_shaped_reward(
+                    -35.0,
+                    death_reason,
+                    98,
+                    (True, True, 1, True),
+                    is_endgame=True,
+                    is_pocket_split=True,
+                    is_pocket_merge=False,
+                    is_hunger_critical=True,
+                    food_reachable=True,
+                    old_food_dist=5,
+                    new_food_dist=5,
+                    done=True,
+                    voluntary_tb=True,
+                    tb_conflict_partition=False,
+                    use_2a_v1_shaping=use_2a,
+                )
+                self.assertAlmostEqual(r_death, -35.0, places=5)
+                self.assertEqual(p_death, [])
+
         # 3. Fix #2 safe tb=0 hungry mask never chooses tb=1 when safe tb=0 exists
         sig_h = np.zeros(agent.global_signal_count, dtype=np.float32)
         sig_h[DANGER_START_IDX : DANGER_START_IDX + 3] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
@@ -837,6 +860,84 @@ class TestAgents(unittest.TestCase):
             self.assertEqual(loaded.global_signal_count, len(custom_labels))
             rep = evaluate_ppo(loaded, episodes=2, board_size=10, seed=2026, max_steps_cap=30)
             self.assertEqual(rep["signal_count"], len(custom_labels))
+
+    def test_ppo_forensic_bugfix_regressions(self) -> None:
+        from collections import deque
+        from snake_lab.ppo import PPO_POLISH_MINE_INTERVAL
+
+        # 1. import_checkpoint() must not leak transient state on in-place agent reuse
+        a1 = PPOAgent(device=torch.device("cpu"))
+        a1._post_restore_cooldown = 35
+        a1._secondary_fill_windows[15] = deque([0.99] * 15, maxlen=20)
+        a1._last_recent_avg_fill = 0.42
+        a1.last_value = 9.99
+
+        a2 = PPOAgent(device=torch.device("cpu"))
+        a2.total_updates = 100
+        a2.best_fill_by_board = {10: 0.50, 15: 0.30}
+        a1.import_checkpoint(a2.export_checkpoint())
+        self.assertEqual(a1._post_restore_cooldown, 0)
+        self.assertEqual(len(a1._secondary_fill_windows), 0)
+        self.assertEqual(a1._last_recent_avg_fill, 0.0)
+        self.assertEqual(a1.last_value, 0.0)
+        # Single weak 15x15 episode must NOT inherit the old model's 0.99 fill window
+        self.assertAlmostEqual(a1.record_secondary_episode(score=5, board_size=15), 0.30, places=4)
+
+        # 2. restore_best_policy() mid-rollout forces runner to reset h_states and prev_dones
+        agent_r = PPOAgent(device=torch.device("cpu"), num_envs=4, rollout_steps=16, chunk_len=8, minibatch_chunks=2)
+        agent_r.best_policy_state = {k: v.detach().cpu().clone() for k, v in agent_r.online_net.state_dict().items()}
+        agent_r.best_fill_ratio = 0.95
+        runner_r = ParallelPPORunner(4, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent_r.gru_dim)
+        for _ in range(5):
+            runner_r.step_alive(agent_r)
+        self.assertGreater(float(runner_r.h_states.norm().item()), 0.0)
+        self.assertTrue(agent_r.restore_best_policy())
+        self.assertEqual(agent_r._rb_ptr, 0)
+        # Next step_alive must see _policy_restore_gen change, zero h_in_snap, and mark prev_dones=1.0
+        runner_r.step_alive(agent_r)
+        assert agent_r._rb_h_in is not None and agent_r._rb_prev_done is not None
+        self.assertEqual(float(np.max(np.abs(agent_r._rb_h_in[0]))), 0.0)
+        self.assertTrue(np.all(agent_r._rb_prev_done[0] == 1.0))
+
+        # 3. effective_tail_bias() is frozen for the entire rollout so mid-rollout fill jumps don't distort KL
+        agent_b = PPOAgent(device=torch.device("cpu"), num_envs=4, rollout_steps=8, chunk_len=4, minibatch_chunks=2, epochs=1)
+        agent_b.best_fill_ratio = 0.70
+        agent_b.best_fill_by_board = {10: 0.70}
+        runner_b = ParallelPPORunner(4, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent_b.gru_dim)
+        runner_b.step_alive(agent_b)
+        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.50, places=5)
+        agent_b.best_fill_ratio = 0.92
+        agent_b.best_fill_by_board[10] = 0.92
+        self.assertAlmostEqual(agent_b.effective_tail_bias(), 0.0, places=5)
+        runner_b.step_alive(agent_b)
+        # Still frozen at 0.50 until optimize() finishes
+        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.50, places=5)
+        for _ in range(6):
+            runner_b.step_alive(agent_b)
+        # After optimize(), _rollout_tail_bias is cleared and next rollout picks up 0.0
+        self.assertIsNone(agent_b._rollout_tail_bias)
+        runner_b.step_alive(agent_b)
+        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.0, places=5)
+
+        # 4. Switching 15x15 -> 10x10 must recalibrate best_avg_score to 10x10 scale
+        agent_sw = PPOAgent(device=torch.device("cpu"))
+        for _ in range(agent_sw.best_min_episodes):
+            agent_sw.record_full_episode(90, "body_collision", board_size=10)
+        agent_sw.on_board_size_changed(15)
+        for _ in range(agent_sw.best_min_episodes):
+            agent_sw.record_full_episode(180, "body_collision", board_size=15)
+        self.assertGreater(agent_sw.best_avg_score, 150.0)
+        agent_sw.on_board_size_changed(10)
+        self.assertLessEqual(agent_sw.best_avg_score, 97.0)
+        self.assertAlmostEqual(agent_sw.best_avg_score, 90.0, places=3)
+
+        # 5. Restarting runner on a polish_mode=True checkpoint resumes _polish_sweep_idx from polish_updates
+        agent_pol = PPOAgent(device=torch.device("cpu"), num_envs=4, rollout_steps=16)
+        agent_pol.polish_mode = True
+        agent_pol.polish_updates = PPO_POLISH_MINE_INTERVAL * 2
+        runner_pol = ParallelPPORunner(4, 10, env_factory=SnakeEnv, gru_dim=agent_pol.gru_dim)
+        runner_pol.step_alive(agent_pol, should_abort=lambda: True)
+        self.assertEqual(runner_pol._polish_sweep_idx, 2)
 
 
 if __name__ == "__main__":
