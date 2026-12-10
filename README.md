@@ -83,9 +83,10 @@ python -m venv venv
 ### Фронтенд (`frontend/`)
 - **`frontend/index.html`**, **`frontend/styles.css`**, **`frontend/config.js`**, **`frontend/renderers.js`**, **`frontend/app.js`**, **`frontend/snake.ico`** — интерфейс приложения (поповеры «Веса»/«Модель», `5` режимов скорости, граф сети, эго-карта `19×19`, графики, «Итог игры», SSE-синхронизация с паузой на фоновой вкладке).
 
-### Тесты и стенды оценки (`tests/`)
+### Тесты, стенды оценки и медиа-инструменты (`tests/`, `tools/`)
 - **`tests/test_snake_env.py`**, **`tests/test_agents.py`**, **`tests/test_web_backend.py`** — юнит-тесты среды, агентов, мульти-поля, CRUD весов и HTTP/SSE API.
 - **`tests/eval_ppo.py`**, **`tests/eval_dqn.py`** — консольные стенды честной оценки и классификации причин смертей на любых картах.
+- **`tools/capture_media.py`** — универсальный CLI-инструмент записи GIF-реплеев на любых картах (`10×10..100×100+`, режимы `gif` и `suite`) и автосъёмки актуальных UI-скриншотов (`screenshots` через Playwright в изолированном сервере).
 
 ### Рабочие данные (`.runtime/`)
 - `snake_ppo*.pt`, `snake_dqn*.pt` — чекпоинты весов и оптимизаторов.
@@ -105,4 +106,11 @@ python -m venv venv
 .\venv\Scripts\python.exe tests\eval_ppo.py eval --board-size 10 --episodes 100
 .\venv\Scripts\python.exe tests\eval_ppo.py eval --board-size 15 --episodes 25
 .\venv\Scripts\python.exe tests\eval_ppo.py multiboard --boards 10,15,20
+```
+
+Запись GIF-реплеев (`10×10..100×100+`) и обновление UI-скриншотов:
+```powershell
+.\venv\Scripts\python.exe tools\capture_media.py gif --board-size 10 --attempts 5 --require-victory --out docs\assets\ppo-victory-10x10.gif
+.\venv\Scripts\python.exe tools\capture_media.py suite --boards 10,15,20,25,35,50,100 --out-dir .runtime\media_showcase
+.\venv\Scripts\python.exe tools\capture_media.py screenshots --out-dir docs\assets
 ```
