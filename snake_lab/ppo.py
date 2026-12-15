@@ -17,7 +17,9 @@ if getattr(torch.version, "hip", None):
     os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "0")
 
 from .config import (
+    APPLE_REWARD,
     DANGER_START_IDX,
+    DIRECTIONS,
     ENDGAME_IDX,
     ENDGAME_MERGE_BONUS,
     ENDGAME_SPLIT_PENALTY,
@@ -43,6 +45,7 @@ from .config import (
     PPO_MAP_FEAT_SIZE,
     PPO_MAP_SIZE,
     PPO_SIGNAL_LABELS,
+    PPO_SPLIT_APPLE_LOCK_PENALTY,
     PPO_VICTORY_EXTRA_BONUS,
     TAIL_BLOCKED_START_IDX,
     TAIL_CLOSE_START_IDX,
@@ -96,6 +99,11 @@ PPO_POLISH_LR_MIN = 3e-6
 PPO_POLISH_ENT_START = 0.002
 PPO_POLISH_ENT_MIN = 0.0002
 PPO_POLISH_MINE_INTERVAL = 300
+PPO_EARLY_C3_START_UPDATES = 2000
+PPO_POLISH_LOGIT_CAP_COEF = 0.002
+PPO_POLISH_LOGIT_HALF_CAP = 3.0
+PPO_SPLIT_APPLE_TCR_MARGIN = 0.02
+PPO_SPLIT_APPLE_TCR_MAX = 0.999
 
 PPO_BEST_WINDOW = 30
 PPO_BEST_MIN_EPISODES = 20
@@ -107,9 +115,6 @@ PPO_FAILURE_ENDGAME_MAXLEN = 32
 PPO_FAILURE_SNAPSHOT_INTERVAL = 5
 PPO_FAILURE_REWIND_TARGET = 14
 PPO_FAILURE_STARVATION_REWIND = 22
-PPO_TAIL_BLOCKED_LOGIT_BIAS = 0.5
-PPO_TAIL_BIAS_ANNEAL_START_FILL = 0.70
-PPO_TAIL_BIAS_ANNEAL_END_FILL = 0.90
 PPO_EMA_TAU = 0.988
 PPO_EMA_POLISH_TAU = 0.988
 PPO_EMA_START_FILL = 0.90
@@ -168,6 +173,36 @@ def valid_action_mask_from_signals(
     return torch.where(none_valid, torch.ones_like(valid, dtype=torch.bool), valid)
 
 
+def compute_endgame_tb0_logit_cap_loss(
+    logits_seq: torch.Tensor,
+    sig_mb: torch.Tensor,
+    *,
+    danger_idx: tuple[int, int, int] | None,
+    tb_idx: tuple[int, int, int] | None,
+    endgame_idx: int | None,
+    margin_half_cap: float = PPO_POLISH_LOGIT_HALF_CAP,
+) -> torch.Tensor:
+    """Мягкий A1b_eg_tb0 штраф сжатия логитов строго между безопасными tb=0 ходами в эндшпиле."""
+    if tb_idx is None or endgame_idx is None or sig_mb.shape[-1] <= max(max(tb_idx), endgame_idx):
+        return torch.zeros((), dtype=logits_seq.dtype, device=logits_seq.device)
+    valid = valid_action_mask_from_signals(sig_mb, danger_idx=danger_idx)
+    tb_ok = _gather_triplet_torch(sig_mb, tb_idx) < 0.5
+    valid_tb0 = valid & tb_ok
+    eg_mask = (sig_mb[..., endgame_idx] > 0.5).unsqueeze(-1)
+    valid_cnt = valid_tb0.sum(dim=-1, keepdim=True)
+    multi = (valid_cnt >= 2) & eg_mask
+    if not bool(multi.any()):
+        return torch.zeros((), dtype=logits_seq.dtype, device=logits_seq.device)
+    denom = valid_cnt.to(logits_seq.dtype).clamp_min(1.0)
+    z_masked = torch.where(valid_tb0, logits_seq, torch.zeros_like(logits_seq))
+    z_mean = z_masked.sum(dim=-1, keepdim=True) / denom
+    active_mask = valid_tb0 & multi
+    z_dev = torch.where(active_mask, (logits_seq - z_mean).abs(), torch.zeros_like(logits_seq))
+    overflow = F.relu(z_dev - float(margin_half_cap))
+    multi_valid_cnt = active_mask.to(logits_seq.dtype).sum().clamp_min(16.0)
+    return (overflow * overflow).sum() / multi_valid_cnt
+
+
 def _evaluate_ppo_pre_step_risks(
     env: object,
     state: np.ndarray,
@@ -197,6 +232,60 @@ def _evaluate_ppo_pre_step_risks(
     return is_transition_to_tail_loss, is_tail_close, tail_dist, is_transition_to_partition
 
 
+def detect_endgame_split_apple_fork(
+    direction: int,
+    head_pos: tuple[int, int],
+    food_pos: tuple[int, int],
+    is_endgame: bool,
+    chosen_action: int,
+    dangers_3: Sequence[float],
+    tail_blocked_3: Sequence[float],
+    tcr_3: Sequence[float] | None,
+) -> tuple[bool, bool, bool]:
+    """Определяет развилку расколотого эндшпильного яблока (C3):
+    возвращает (ate_split_with_better_alt, skipped_split_apple_for_tcr, is_split_after_chosen).
+    """
+    if tcr_3 is None or len(tcr_3) < 3:
+        return False, False, False
+    act = int(chosen_action)
+    tcr_act = float(tcr_3[act])
+    is_split_after_chosen = tcr_act < PPO_SPLIT_APPLE_TCR_MAX
+    if not is_endgame:
+        return False, False, is_split_after_chosen
+
+    safe_tb0 = (
+        float(dangers_3[0]) < 0.5 and float(tail_blocked_3[0]) < 0.5,
+        float(dangers_3[1]) < 0.5 and float(tail_blocked_3[1]) < 0.5,
+        float(dangers_3[2]) < 0.5 and float(tail_blocked_3[2]) < 0.5,
+    )
+    if not safe_tb0[act]:
+        return False, False, is_split_after_chosen
+
+    hx, hy = int(head_pos[0]), int(head_pos[1])
+    fx, fy = int(food_pos[0]), int(food_pos[1])
+    is_apple = [False, False, False]
+    for a in range(3):
+        mx, my = DIRECTIONS[relative_to_absolute(direction, a)]
+        is_apple[a] = (hx + mx == fx) and (hy + my == fy)
+
+    ate_split_with_better_alt = False
+    skipped_split_apple_for_tcr = False
+    if is_apple[act] and is_split_after_chosen:
+        best_alt_tcr = max(
+            (float(tcr_3[b]) for b in range(3) if b != act and safe_tb0[b] and not is_apple[b]),
+            default=-1.0,
+        )
+        if best_alt_tcr > tcr_act + PPO_SPLIT_APPLE_TCR_MARGIN:
+            ate_split_with_better_alt = True
+    elif not is_apple[act]:
+        for a in range(3):
+            if a != act and is_apple[a] and safe_tb0[a] and float(tcr_3[a]) < PPO_SPLIT_APPLE_TCR_MAX:
+                if tcr_act > float(tcr_3[a]) + PPO_SPLIT_APPLE_TCR_MARGIN:
+                    skipped_split_apple_for_tcr = True
+                    break
+    return ate_split_with_better_alt, skipped_split_apple_for_tcr, is_split_after_chosen
+
+
 def compute_ppo_v2_shaped_reward(
     raw_reward: float,
     reason: str,
@@ -214,13 +303,20 @@ def compute_ppo_v2_shaped_reward(
     voluntary_tb: bool = False,
     tb_conflict_partition: bool = False,
     use_2a_v1_shaping: bool = False,
+    use_c3_shaping: bool = False,
+    ate_split_with_better_alt: bool = False,
+    skipped_split_apple_for_tcr: bool = False,
+    is_split_after_chosen: bool = False,
 ) -> tuple[float, list[str]]:
-    """Формирует награду шага PPO-v2 (в фазе полировки 2A-v1 штрафует суицидальные tb=1 яблоки)."""
+    """Формирует награду шага PPO-v2 (C3 с u2000 против замков [1,1]; в polish_mode дополнительно 2A-v1)."""
     if done and reason != "victory":
         return float(raw_reward), []
+    eff_c3 = bool(use_2a_v1_shaping or use_c3_shaping)
+    is_trans_tl, is_tc, tail_dist, is_trans_part = pre_step_risks
+    eff_tc = bool(is_tc and not (eff_c3 and skipped_split_apple_for_tcr))
+    eff_pocket_merge = bool(is_pocket_merge and not (eff_c3 and is_endgame and reason == "apple" and is_split_after_chosen))
     if use_2a_v1_shaping:
-        is_trans_tl, is_tc, tail_dist, is_trans_part = pre_step_risks
-        pre_adj = (False, is_tc, tail_dist, bool(is_trans_part and not tb_conflict_partition))
+        pre_adj = (False, eff_tc, tail_dist, bool(is_trans_part and not tb_conflict_partition))
         shaped_reward, extra_penalties = apply_step_risk_shaping(
             raw_reward,
             reason,
@@ -228,7 +324,7 @@ def compute_ppo_v2_shaped_reward(
             pre_adj,
             is_endgame=is_endgame,
             is_pocket_split=is_pocket_split,
-            is_pocket_merge=is_pocket_merge,
+            is_pocket_merge=eff_pocket_merge,
             endgame_split_penalty=ENDGAME_SPLIT_PENALTY,
             endgame_merge_bonus=ENDGAME_MERGE_BONUS,
             is_hunger_critical=is_hunger_critical,
@@ -238,19 +334,23 @@ def compute_ppo_v2_shaped_reward(
             shaped_reward -= float(TAIL_LOSS_PENALTY)
             extra_penalties.append("tail_loss")
     else:
+        pre_adj = (is_trans_tl, eff_tc, tail_dist, is_trans_part)
         shaped_reward, extra_penalties = apply_step_risk_shaping(
             raw_reward,
             reason,
             snake_len,
-            pre_step_risks,
+            pre_adj,
             is_endgame=is_endgame,
             is_pocket_split=is_pocket_split,
-            is_pocket_merge=is_pocket_merge,
+            is_pocket_merge=eff_pocket_merge,
             endgame_split_penalty=ENDGAME_SPLIT_PENALTY,
             endgame_merge_bonus=ENDGAME_MERGE_BONUS,
             is_hunger_critical=is_hunger_critical,
             critical_hunger_penalty=PPO_CRITICAL_HUNGER_PENALTY,
         )
+    if eff_c3 and (not done) and reason == "apple" and ate_split_with_better_alt and (not is_hunger_critical):
+        shaped_reward -= float(APPLE_REWARD) + float(PPO_SPLIT_APPLE_LOCK_PENALTY)
+        extra_penalties.append("split_apple_lock")
 
     if reason == "victory":
         shaped_reward += float(PPO_VICTORY_EXTRA_BONUS)
@@ -302,10 +402,12 @@ class PPOAgent:
         lr: float = PPO_LR,
         epochs: int = PPO_EPOCHS,
         minibatch_size: int = PPO_MINIBATCH_SIZE,
-        tail_blocked_logit_bias: float = PPO_TAIL_BLOCKED_LOGIT_BIAS,
         schedule_updates: float = PPO_SCHEDULE_UPDATES,
         polish_start_updates: int = PPO_POLISH_START_UPDATES,
         polish_min_fill: float = PPO_POLISH_MIN_FILL,
+        early_c3_start_updates: int = PPO_EARLY_C3_START_UPDATES,
+        polish_logit_cap_coef: float = PPO_POLISH_LOGIT_CAP_COEF,
+        polish_logit_cap_half: float = PPO_POLISH_LOGIT_HALF_CAP,
     ) -> None:
         self.device = _normalize_torch_device(device)
         if self.device.type == "cpu" and hasattr(torch, "set_flush_denormal"):
@@ -335,11 +437,15 @@ class PPOAgent:
         self._tail_blocked_idx = _resolve_triplet_indices(
             self._label_to_idx, ("tail_blocked_forward", "tail_blocked_left", "tail_blocked_right")
         )
+        self._tcr_idx = _resolve_triplet_indices(
+            self._label_to_idx, ("tail_comp_ratio_forward", "tail_comp_ratio_left", "tail_comp_ratio_right")
+        )
         self._prev_act_idx = _resolve_triplet_indices(
             self._label_to_idx, ("prev_act_forward", "prev_act_left", "prev_act_right")
         )
         self._hunger_critical_idx: int | None = self._label_to_idx.get("hunger_critical")
         self._hunger_ratio_idx: int | None = self._label_to_idx.get("hunger_ratio")
+        self._endgame_idx: int | None = self._label_to_idx.get("endgame")
         if len(self.signal_labels) == self.global_signal_count and all(
             name in PPO_FEATURE_ID_BY_NAME for name in self.signal_labels
         ):
@@ -374,10 +480,12 @@ class PPOAgent:
         self.lr_min = float(PPO_LR_MIN)
         self.epochs = int(epochs)
         self.minibatch_size = int(minibatch_size)
-        self.tail_blocked_logit_bias = float(tail_blocked_logit_bias)
         self.schedule_updates = float(schedule_updates)
         self.polish_start_updates = int(polish_start_updates)
         self.polish_min_fill = float(polish_min_fill)
+        self.early_c3_start_updates = int(early_c3_start_updates)
+        self.polish_logit_cap_coef = float(polish_logit_cap_coef)
+        self.polish_logit_cap_half = float(polish_logit_cap_half)
 
         net_kwargs = {
             "sig_dim": self.global_signal_count,
@@ -427,6 +535,8 @@ class PPOAgent:
         self.best_avg_score: float = 0.0
         self.best_fill_ratio: float = 0.0
         self.best_fill_by_board: dict[int, float] = {}
+        self.active_training_boards: tuple[int, ...] = ()
+        self._primary_training_board: int = 0
         self._secondary_fill_windows: dict[int, Deque[float]] = {}
         self.best_policy_state: dict[str, torch.Tensor] | None = None
         self.best_policy_updates: int = 0
@@ -437,7 +547,6 @@ class PPOAgent:
         self._critic_warmup_updates: int = 0
         self._post_restore_cooldown: int = 0
         self._policy_restore_gen: int = 0
-        self._rollout_tail_bias: float | None = None
 
         self._rb_cap: int = 0
         self._rb_num_envs: int = 0
@@ -488,40 +597,48 @@ class PPOAgent:
             best = max(best, max(self.best_fill_by_board.values()))
         return best
 
-    def effective_tail_bias(self) -> float:
-        """Плавно зануляет мягкий сдвиг логита tail_blocked при выходе в эндшпиль и в фазе полировки."""
-        if self.polish_mode:
-            return 0.0
-        base = self.tail_blocked_logit_bias
-        if base <= 0.0:
-            return 0.0
-        fill = self._global_best_fill()
-        if fill <= PPO_TAIL_BIAS_ANNEAL_START_FILL:
-            return base
-        if fill >= PPO_TAIL_BIAS_ANNEAL_END_FILL:
-            return 0.0
-        span = max(1e-6, PPO_TAIL_BIAS_ANNEAL_END_FILL - PPO_TAIL_BIAS_ANNEAL_START_FILL)
-        frac = (fill - PPO_TAIL_BIAS_ANNEAL_START_FILL) / span
-        return base * (1.0 - frac)
+    def set_active_training_boards(
+        self,
+        boards: Sequence[int] | None,
+        *,
+        primary_board: int | None = None,
+    ) -> None:
+        """Регистрирует активные размеры карт текущего обучения (одна карта или мультиборд)."""
+        if not boards:
+            self.active_training_boards = ()
+            self._primary_training_board = int(primary_board) if primary_board is not None else 0
+            return
+        unique = tuple(sorted({int(b) for b in boards}))
+        self.active_training_boards = unique
+        self._primary_training_board = int(primary_board) if primary_board is not None else unique[0]
+
+    def polish_readiness_status(self) -> tuple[float, int | None]:
+        """Возвращает (min_fill, weakest_board) по всем активным картам для допуска к polish_mode."""
+        if not self.active_training_boards:
+            return self._global_best_fill(), None
+        min_fill = 2.0
+        weakest: int | None = None
+        single = len(self.active_training_boards) == 1
+        for bs in self.active_training_boards:
+            bf = float(self.best_fill_by_board.get(bs, 0.0))
+            if single or bs == self._primary_training_board:
+                bf = max(bf, float(self.best_fill_ratio))
+            if bf < min_fill:
+                min_fill = bf
+                weakest = bs
+        return (min_fill if weakest is not None else self._global_best_fill()), weakest
+
+    def polish_readiness_fill(self) -> float:
+        """Минимальная заполненность среди всех активных карт обучения (порог готовности к polish_mode)."""
+        return self.polish_readiness_status()[0]
 
     def _masked_policy_logits(
         self,
         logits: torch.Tensor,
         signals: torch.Tensor,
-        *,
-        eff_bias_override: float | None = None,
     ) -> torch.Tensor:
         valid_mask = valid_action_mask_from_signals(signals, danger_idx=self._danger_idx)
-        adjusted = logits
-        eff_bias = self.effective_tail_bias() if eff_bias_override is None else float(eff_bias_override)
-        tb_idx = self._tail_blocked_idx
-        if eff_bias != 0.0 and tb_idx is not None and signals.shape[-1] > max(tb_idx):
-            tail_blocked = _gather_triplet_torch(signals, tb_idx) > 0.5
-            safe_and_tail_ok = valid_mask & (~tail_blocked)
-            has_tail_ok = safe_and_tail_ok.any(dim=-1, keepdim=True)
-            penalize_mask = has_tail_ok & valid_mask & tail_blocked
-            adjusted = torch.where(penalize_mask, adjusted - eff_bias, adjusted)
-        return adjusted.masked_fill(~valid_mask, -1e9)
+        return logits.masked_fill(~valid_mask, -1e9)
 
     def _masked_policy_logits_np(
         self,
@@ -542,19 +659,6 @@ class PPOAgent:
         if not np.any(valid):
             valid = np.ones(n_act, dtype=np.bool_)
         adjusted = logits_np.astype(np.float32, copy=True)
-        eff_bias = self.effective_tail_bias()
-        if eff_bias != 0.0:
-            if self._tail_blocked_idx is not None and sig_np.size > max(self._tail_blocked_idx):
-                tail_blocked = _gather_triplet_np(sig_np, self._tail_blocked_idx) > 0.5
-            elif risk_sig is not None and risk_sig.size >= TAIL_BLOCKED_START_IDX + n_act:
-                tail_blocked = risk_sig[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
-            else:
-                tail_blocked = None
-            if tail_blocked is not None:
-                safe_and_tail_ok = valid & (~tail_blocked)
-                if np.any(safe_and_tail_ok):
-                    penalize = valid & tail_blocked
-                    adjusted[penalize] -= float(eff_bias)
         adjusted[~valid] = -1e9
         return adjusted
 
@@ -579,7 +683,7 @@ class PPOAgent:
         prog = min(1.0, max(0.0, float(self.total_updates) / max(1.0, self.schedule_updates)))
         cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
         lr = self.lr_min + (self.base_lr - self.lr_min) * cosine
-        if self.polish_start_updates > 0 and self._global_best_fill() < self.polish_min_fill:
+        if self.polish_start_updates > 0 and self.polish_readiness_fill() < self.polish_min_fill:
             lr = max(lr, PPO_POLISH_LR_START)
         if self._post_restore_cooldown > 0:
             lr *= 0.6
@@ -597,7 +701,7 @@ class PPOAgent:
         prog = min(1.0, max(0.0, float(self.total_updates) / max(1.0, self.schedule_updates)))
         cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
         ent = self.ent_min + (self.ent_coef - self.ent_min) * cosine
-        if self.polish_start_updates > 0 and self._global_best_fill() < self.polish_min_fill:
+        if self.polish_start_updates > 0 and self.polish_readiness_fill() < self.polish_min_fill:
             ent = max(ent, PPO_POLISH_ENT_START)
         if self._board_adapt_boost > 0.0:
             g_fill = self._global_best_fill()
@@ -1132,26 +1236,7 @@ class PPOAgent:
         none_valid = ~valid.any(axis=1, keepdims=True)
         valid = np.where(none_valid, True, valid)
 
-        if training:
-            if self._rb_ptr == 0 or self._rollout_tail_bias is None:
-                self._rollout_tail_bias = self.effective_tail_bias()
-            eff_bias = self._rollout_tail_bias
-        else:
-            eff_bias = self.effective_tail_bias()
-        adjusted = logits_np
-        if eff_bias != 0.0:
-            if self._tail_blocked_idx is not None and states.shape[1] > max(self._tail_blocked_idx):
-                tb = _gather_triplet_np(states, self._tail_blocked_idx) > 0.5
-            elif risk_states is not None and risk_states.shape[1] >= TAIL_BLOCKED_START_IDX + n_act:
-                tb = risk_states[:, TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + n_act] > 0.5
-            else:
-                tb = None
-            if tb is not None:
-                safe_and_ok = valid & (~tb)
-                has_ok = safe_and_ok.any(axis=1, keepdims=True)
-                adjusted = np.where(has_ok & valid & tb, adjusted - float(eff_bias), adjusted)
-
-        masked = np.where(valid, adjusted, -1e9).astype(np.float32, copy=False)
+        masked = np.where(valid, logits_np, -1e9).astype(np.float32, copy=False)
         shifted = masked - masked.max(axis=1, keepdims=True)
         ex = np.exp(shifted)
         sum_ex = ex.sum(axis=1, keepdims=True)
@@ -1249,7 +1334,6 @@ class PPOAgent:
 
     def clear_rollout(self) -> None:
         self._rb_ptr = 0
-        self._rollout_tail_bias = None
 
     def store_rollout_step(
         self,
@@ -1374,7 +1458,6 @@ class PPOAgent:
         cur_ent = self._current_ent_coef()
         cur_clip = self._current_clip_coef()
         cur_tkl = self._current_target_kl()
-        rollout_bias = self._rollout_tail_bias if self._rollout_tail_bias is not None else self.effective_tail_bias()
         for pg in self.optimizer.param_groups:
             pg["lr"] = cur_lr
 
@@ -1425,9 +1508,7 @@ class PPOAgent:
                     map_mb = c_map_nhwc[idx].transpose(0, 1).contiguous().permute(0, 1, 4, 2, 3)
                     logits_seq, vals_seq, _ = self.online_net.forward_seq(sig_mb, map_mb, h0_mb, pdone_mb)
 
-                masked_logits = self._masked_policy_logits(
-                    logits_seq, sig_mb, eff_bias_override=rollout_bias
-                )
+                masked_logits = self._masked_policy_logits(logits_seq, sig_mb)
 
                 flat_logits = masked_logits.reshape(L * m, -1)
                 log_probs_all = F.log_softmax(flat_logits, dim=-1)
@@ -1465,6 +1546,16 @@ class PPOAgent:
                     loss = self.vf_coef * v_loss
                 else:
                     loss = pg_loss - cur_ent * entropy + self.vf_coef * v_loss
+                    if self.polish_mode and self.polish_logit_cap_coef > 0.0:
+                        lcap_loss = compute_endgame_tb0_logit_cap_loss(
+                            logits_seq,
+                            sig_mb,
+                            danger_idx=self._danger_idx,
+                            tb_idx=self._tail_blocked_idx,
+                            endgame_idx=self._endgame_idx,
+                            margin_half_cap=self.polish_logit_cap_half,
+                        )
+                        loss = loss + self.polish_logit_cap_coef * lcap_loss
 
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1489,7 +1580,6 @@ class PPOAgent:
         val_acc = float(val_t.item()) if updates_in_opt > 0 else 0.0
 
         self._rb_ptr = 0
-        self._rollout_tail_bias = None
         if updates_in_opt == 0:
             return None
 
@@ -1502,7 +1592,7 @@ class PPOAgent:
         elif (
             self.polish_start_updates > 0
             and self.total_updates >= self.polish_start_updates
-            and self._global_best_fill() >= self.polish_min_fill
+            and self.polish_readiness_fill() >= self.polish_min_fill
         ):
             # Автоматический переход к фазе полировки 2A-v1 после базового обучения и выхода в эндшпиль
             self.polish_mode = True
@@ -1749,6 +1839,9 @@ class PPOAgent:
             )
             self._tail_blocked_idx = _resolve_triplet_indices(
                 self._label_to_idx, ("tail_blocked_forward", "tail_blocked_left", "tail_blocked_right")
+            )
+            self._tcr_idx = _resolve_triplet_indices(
+                self._label_to_idx, ("tail_comp_ratio_forward", "tail_comp_ratio_left", "tail_comp_ratio_right")
             )
             self._prev_act_idx = _resolve_triplet_indices(
                 self._label_to_idx, ("prev_act_forward", "prev_act_left", "prev_act_right")
@@ -2549,6 +2642,7 @@ class ParallelPPORunner:
         return True
 
     def step_alive(self, agent: PPOAgent, *, should_abort: Callable[[], bool] | None = None) -> list[dict[str, Any]]:
+        agent.set_active_training_boards(self.slot_boards, primary_board=self.board_size)
         cur_restore_gen = int(getattr(agent, "_policy_restore_gen", 0))
         if self._seen_restore_gen >= 0 and cur_restore_gen != self._seen_restore_gen:
             self.h_states.zero_()
@@ -2603,6 +2697,8 @@ class ParallelPPORunner:
         completed: list[dict[str, Any]] = []
         reset_indices: list[int] = []
         use_2a_v1 = bool(agent.polish_mode)
+        early_c3_start = int(getattr(agent, "early_c3_start_updates", PPO_EARLY_C3_START_UPDATES))
+        use_c3 = bool(use_2a_v1 or (early_c3_start >= 0 and int(agent.total_updates) >= early_c3_start))
         risk_rows = risk_states.tolist()
 
         for idx, env in enumerate(self.envs):
@@ -2659,6 +2755,29 @@ class ParallelPPORunner:
             food_reachable = risk_row[FOOD_REACHABLE_IDX] > 0.5
             old_food_dist = abs(env.snake[0][0] - env.food[0]) + abs(env.snake[0][1] - env.food[1])
 
+            ate_split_with_better_alt = False
+            skipped_split_apple_for_tcr = False
+            is_split_after_chosen = False
+            tcr_idx = agent._tcr_idx
+            if use_c3 and is_endgame and tcr_idx is not None and states.shape[1] > max(tcr_idx):
+                tcr_3 = (
+                    float(states[idx, tcr_idx[0]]),
+                    float(states[idx, tcr_idx[1]]),
+                    float(states[idx, tcr_idx[2]]),
+                )
+                ate_split_with_better_alt, skipped_split_apple_for_tcr, is_split_after_chosen = (
+                    detect_endgame_split_apple_fork(
+                        env.direction,
+                        env.snake[0],
+                        env.food,
+                        is_endgame,
+                        act,
+                        risk_row[DANGER_START_IDX : DANGER_START_IDX + 3],
+                        risk_row[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3],
+                        tcr_3,
+                    )
+                )
+
             abs_dir = relative_to_absolute(env.direction, act)
             _, reward, done, info = env.step(abs_dir, return_obs=False)
             reason = str(info["reason"])
@@ -2680,6 +2799,10 @@ class ParallelPPORunner:
                 voluntary_tb=voluntary_tb,
                 tb_conflict_partition=tb_conflict_partition,
                 use_2a_v1_shaping=use_2a_v1,
+                use_c3_shaping=use_c3,
+                ate_split_with_better_alt=ate_split_with_better_alt,
+                skipped_split_apple_for_tcr=skipped_split_apple_for_tcr,
+                is_split_after_chosen=is_split_after_chosen,
             )
 
             all_penalties = [str(item) for item in info.get("penalty_reasons", [])] + extra_penalties
@@ -2845,8 +2968,10 @@ def mine_greedy_failures_ponr(
         last_eat_snap: list[dict[str, object]] = [
             getattr(env, "export_fast_snapshot", env.export_state)() for env in local_runner.envs
         ]
+        pre_split_eat_snap: list[dict[str, object] | None] = [None] * n_slots
         ring_snaps: list[deque[tuple[int, dict[str, object]]]] = [deque(maxlen=8) for _ in range(n_slots)]
         ponr_snap: list[dict[str, object] | None] = [None] * n_slots
+        tcr_idx = agent._tcr_idx
 
         fail_buf = runner.failure_buffers_by_board.get(board_size, runner.failure_replay_buffer)
         end_buf = runner.endgame_buffers_by_board.get(board_size, runner.endgame_failure_buffer)
@@ -2893,10 +3018,41 @@ def mine_greedy_failures_ponr(
                     probs_np = agent._softmax_np(masked_np)
                     hr = float(env.steps_without_food) / max(1.0, float(hunger_budget_for(env.score, board_size)))
                     act, _, _ = agent._pick_eval_action(probs_np, sig, masked_np, hunger_ratio=hr, risk_sig=risk_sig)
+
+                    ate_split_fork = False
+                    if tcr_idx is not None and sig.size > max(tcr_idx):
+                        tcr_3 = (float(sig[tcr_idx[0]]), float(sig[tcr_idx[1]]), float(sig[tcr_idx[2]]))
+                        ate_split_fork, _, _ = detect_endgame_split_apple_fork(
+                            env.direction,
+                            env.snake[0],
+                            env.food,
+                            bool(float(risk_sig[ENDGAME_IDX]) > 0.5),
+                            act,
+                            dng,
+                            tb,
+                            tcr_3,
+                        )
+                    pre_step_snap_m = snap_fn() if ate_split_fork else None
+
                     env.step(relative_to_absolute(env.direction, act), return_obs=False)
 
                     if not env.done and env.last_reason == "apple":
                         last_eat_snap[i] = snap_fn()
+                        if ate_split_fork and pre_step_snap_m is not None:
+                            pick_pre = None
+                            if ring_snaps[i]:
+                                target_st = int(env.step_count) - 3
+                                best_s = None
+                                for st_num, st_obj in ring_snaps[i]:
+                                    if st_num <= int(env.step_count) - 1 and (
+                                        best_s is None or abs(st_num - target_st) < abs(best_s[0] - target_st)
+                                    ):
+                                        best_s = (st_num, st_obj)
+                                if best_s is not None and not bool(best_s[1].get("done", False)):
+                                    pick_pre = best_s[1]
+                            pre_split_eat_snap[i] = pick_pre if pick_pre is not None else pre_step_snap_m
+                        else:
+                            pre_split_eat_snap[i] = None
 
                     if env.done or env.step_count >= cap:
                         done_count += 1
@@ -2909,9 +3065,14 @@ def mine_greedy_failures_ponr(
                             if fill_ratio >= PPO_FAILURE_MIN_FILL:
                                 snap: dict[str, object] | None = None
                                 if rsn in ("starvation", "step_cap"):
-                                    cand = last_eat_snap[i]
-                                    if not bool(cand.get("done", False)):
-                                        snap = cand
+                                    if pre_split_eat_snap[i] is not None and not bool(
+                                        pre_split_eat_snap[i].get("done", False)
+                                    ):
+                                        snap = pre_split_eat_snap[i]
+                                    else:
+                                        cand = last_eat_snap[i]
+                                        if not bool(cand.get("done", False)):
+                                            snap = cand
                                 else:
                                     cand = ponr_snap[i]
                                     if cand is not None and not bool(cand.get("done", False)) and int(cand.get("board_size", board_size)) == board_size:
@@ -2933,6 +3094,7 @@ def mine_greedy_failures_ponr(
                             local_runner.prev_actions[i] = -1
                             reset_indices.append(i)
                             last_eat_snap[i] = snap_fn()
+                            pre_split_eat_snap[i] = None
                             ring_snaps[i].clear()
                             ponr_snap[i] = None
                             started += 1

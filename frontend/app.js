@@ -63,6 +63,11 @@ class SnakeLabApp {
     this.leaderStat = document.getElementById("leaderStat");
     this.auxMetricLabel = document.getElementById("auxMetricLabel");
     this.auxMetricStat = document.getElementById("auxMetricStat");
+    this.ppoPhaseBar = document.getElementById("ppoPhaseBar");
+    this.ppoPhaseBadge = document.getElementById("ppoPhaseBadge");
+    this.ppoPhaseBaseFill = document.getElementById("ppoPhaseBaseFill");
+    this.ppoPhasePolishFill = document.getElementById("ppoPhasePolishFill");
+    this.ppoPhaseMeta = document.getElementById("ppoPhaseMeta");
     this.decisionMeta = document.getElementById("decisionMeta");
     this.chartMetricLabel = document.getElementById("chartMetricLabel");
     this.chartMetricDescription = document.getElementById("chartMetricDescription");
@@ -1883,6 +1888,7 @@ class SnakeLabApp {
     const signalCount = (this.state?.global_signals?.labels ?? []).length;
     const isSmartContext = this.smartContextActive || this.state.mode === "smart";
     const isPpo = !isSmartContext && this.state.agent_kind === "ppo";
+    this.renderPpoPhaseBar(isPpo);
     const ppoMapSize = Number(this.state?.ppo_map_size ?? this.state?.network?.ego_map?.[0]?.length ?? 11);
     const inputLabel = isPpo ? `${signalCount} сигн. + ${ppoMapSize}×${ppoMapSize}` : `${signalCount} сигналов`;
     this.stableHeroProfile = {
@@ -2288,11 +2294,13 @@ class SnakeLabApp {
     const penalties = Array.isArray(rules.penalties) ? rules.penalties : [];
     const renderItems = (items, toneClass) => items.map((item) => {
       const title = item.formula ? ` title="${escapeText(item.formula)}"` : "";
-      return `<span class="${toneClass}"${title}>${escapeText(item.label ?? "-")} <code>${escapeText(item.value ?? "")}</code></span>`;
+      const cls = item.polish ? `${toneClass} is-polish-rule` : toneClass;
+      return `<span class="${cls}"${title}>${escapeText(item.label ?? "-")} <code>${escapeText(item.value ?? "")}</code></span>`;
     }).join("");
     const sections = [["Бонусы", bonuses, "is-good"], ["Штрафы", penalties, "is-bad"]].filter(([, items]) => items.length > 0);
     const noteText = String(rules.note ?? "").trim();
-    const noteHtml = noteText ? `<div class="ctrl-reward-note">${escapeText(noteText)}</div>` : "";
+    const noteCls = rules.polish_mode ? "ctrl-reward-note is-polish-note" : "ctrl-reward-note";
+    const noteHtml = noteText ? `<div class="${noteCls}">${escapeText(noteText)}</div>` : "";
     const markup = sections.map(([title, items, toneClass]) => `<div class="ctrl-reward-group"><span class="ctrl-reward-title">${title}</span><div class="reward-list">${renderItems(items, toneClass)}</div></div>`).join("") + noteHtml;
     if (markup !== this.lastRewardRulesMarkup) { this.lastRewardRulesMarkup = markup; this.setHtml(this.rewardRulesBody, markup); }
   }
@@ -2362,10 +2370,9 @@ class SnakeLabApp {
     } else if (isPpo) {
       this.setText(this.updatesLabel, "Updates");
       this.setText(this.leaderStat, String(this.state.stats.updates ?? 0));
-      this.setText(this.auxMetricLabel, "Tail bias");
-      const effBias = Number(this.state.stats.effective_tail_bias ?? 0);
-      this.setText(this.auxMetricStat, effBias <= 0.001 ? "0.00" : effBias.toFixed(2));
-      if (this.auxMetricStat) this.auxMetricStat.title = "Мягкий бутстрап tail_blocked: плавно зануляется 0.50 → 0.00 при росте заполнения поля";
+      this.setText(this.auxMetricLabel, "Entropy");
+      this.setText(this.auxMetricStat, Number(this.state.stats.entropy ?? 0).toFixed(3));
+      if (this.auxMetricStat) this.auxMetricStat.title = "Энтропия политики PPO (мера исследования ходов)";
     } else {
       this.setText(this.updatesLabel, "Updates");
       this.setText(this.leaderStat, String(this.state.stats.updates ?? 0));
@@ -2373,6 +2380,7 @@ class SnakeLabApp {
       this.setText(this.auxMetricStat, Number(this.state.stats.epsilon ?? 0).toFixed(3));
       if (this.auxMetricStat) this.auxMetricStat.title = "Доля случайных ходов (exploration) DQN";
     }
+    this.renderPpoPhaseBar(isPpo);
     const ppoMapSize = Number(this.state?.ppo_map_size ?? this.state?.network?.ego_map?.[0]?.length ?? 11);
     this.setText(this.chartMetricLabel, isSmart ? "Средний" : "Loss");
     this.setText(
@@ -2386,6 +2394,66 @@ class SnakeLabApp {
     this.renderDecisionSummary();
     this.renderDecisionStats();
     this.renderRewardRules();
+  }
+
+  renderPpoPhaseBar(isPpo) {
+    if (!this.ppoPhaseBar) return;
+    if (!isPpo || !this.state?.stats) {
+      this.ppoPhaseBar.hidden = true;
+      return;
+    }
+    const st = this.state.stats;
+    const updates = Math.max(0, Number(st.updates ?? 0));
+    const polishMode = Boolean(st.polish_mode);
+    const polishUpd = Math.max(0, Number(st.polish_updates ?? 0));
+    const startUpd = Math.max(1, Number(st.polish_start_updates || 7324));
+    const durUpd = Math.max(1, Number(st.polish_duration_updates || 1200));
+    const minFill = Number(st.polish_min_fill || 0.85);
+    const readinessFill = Math.max(0, Math.min(1, Number(st.polish_readiness_fill ?? st.global_best_fill ?? st.best_fill_ratio ?? 0)));
+    const waitingBoard = Number(st.polish_waiting_board || 0);
+    const lr = Number(st.ppo_lr ?? 0);
+    const lrStr = lr > 0 ? lr.toExponential(1) : "—";
+
+    this.ppoPhaseBar.hidden = false;
+    this.ppoPhaseBar.classList.remove("is-base", "is-waiting", "is-polish", "is-done");
+
+    if (polishMode) {
+      if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = "100%";
+      if (polishUpd >= durUpd) {
+        const extra = polishUpd - durUpd;
+        this.ppoPhaseBar.classList.add("is-done");
+        this.setText(this.ppoPhaseBadge, "Polish ✓");
+        if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "100%";
+        this.setText(this.ppoPhaseMeta, extra > 0 ? `+${extra}` : "готов");
+        this.ppoPhaseBar.title = `Polish пройден, дошлифовка · LR ${lrStr}`;
+      } else {
+        const pct = Math.max(0, Math.min(100, Math.round((polishUpd / durUpd) * 100)));
+        this.ppoPhaseBar.classList.add("is-polish");
+        this.setText(this.ppoPhaseBadge, "Polish");
+        if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = `${pct}%`;
+        this.setText(this.ppoPhaseMeta, `${polishUpd}/${durUpd}`);
+        this.ppoPhaseBar.title = `Фаза 2/2 (Polish): ${polishUpd}/${durUpd} upd · LR ${lrStr}`;
+      }
+    } else if (updates >= startUpd && readinessFill < minFill) {
+      const fillPct = Math.round(readinessFill * 100);
+      const targetPct = Math.round(minFill * 100);
+      const basePct = Math.min(100, Math.round((readinessFill / Math.max(0.01, minFill)) * 100));
+      const boardTag = waitingBoard > 0 ? `${waitingBoard}×${waitingBoard} ` : "fill ";
+      this.ppoPhaseBar.classList.add("is-waiting");
+      this.setText(this.ppoPhaseBadge, "База");
+      if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = `${basePct}%`;
+      if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "0%";
+      this.setText(this.ppoPhaseMeta, `${boardTag}${fillPct}/${targetPct}%`);
+      this.ppoPhaseBar.title = `Фаза 1/2: ждёт ${boardTag}≥${targetPct}% (сейчас ${fillPct}%) · LR ${lrStr}`;
+    } else {
+      const pct = Math.max(0, Math.min(100, Math.round((updates / startUpd) * 100)));
+      this.ppoPhaseBar.classList.add("is-base");
+      this.setText(this.ppoPhaseBadge, "База");
+      if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = `${pct}%`;
+      if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "0%";
+      this.setText(this.ppoPhaseMeta, `${updates}/${startUpd}`);
+      this.ppoPhaseBar.title = `Фаза 1/2 (База): до Polish ${Math.max(0, startUpd - updates)} upd · LR ${lrStr}`;
+    }
   }
 
   // Оптимизированный 60 FPS рендеринг игры с субклеточной интерполяцией и кэшем фона

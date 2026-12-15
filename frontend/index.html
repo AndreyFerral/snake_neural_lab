@@ -181,10 +181,21 @@
             <div id="epsilonStat" class="ctrl-hunger-row"></div>
           </div>
 
-          <div class="ctrl-agent-meta">
-            <span class="ctrl-agent-meta-item"><small>Эпизод</small><b id="epochStat">0</b></span>
-            <span class="ctrl-agent-meta-item"><small id="updatesLabel">Updates</small><b id="leaderStat">0</b></span>
-            <span class="ctrl-agent-meta-item"><small id="auxMetricLabel">Epsilon</small><b id="auxMetricStat">0.000</b></span>
+          <div class="ctrl-card ctrl-agent-card">
+            <div class="ctrl-agent-meta">
+              <span class="ctrl-agent-meta-item"><small>Эпизод</small><b id="epochStat">0</b></span>
+              <span class="ctrl-agent-meta-item"><small id="updatesLabel">Updates</small><b id="leaderStat">0</b></span>
+              <span class="ctrl-agent-meta-item"><small id="auxMetricLabel">Epsilon</small><b id="auxMetricStat">0.000</b></span>
+            </div>
+
+            <div id="ppoPhaseBar" class="ctrl-ppo-phase" hidden>
+              <span id="ppoPhaseBadge" class="ctrl-ppo-phase-badge">База</span>
+              <span class="ctrl-ppo-phase-tracks" aria-hidden="true">
+                <span class="ctrl-ppo-phase-track is-base-seg"><span id="ppoPhaseBaseFill" class="ctrl-ppo-phase-fill"></span></span>
+                <span class="ctrl-ppo-phase-track is-polish-seg"><span id="ppoPhasePolishFill" class="ctrl-ppo-phase-fill"></span></span>
+              </span>
+              <span id="ppoPhaseMeta" class="ctrl-ppo-phase-meta">0/7324</span>
+            </div>
           </div>
 
           <div class="ctrl-card ctrl-decision-card">

@@ -80,8 +80,6 @@ def _classify_failure(
         return reason
 
     window = trace[-20:]
-    # Проверяем, мешал ли tail_blocked_logit_bias (raw_greedy != chosen_action)
-    bias_overrides = sum(1 for st in window if st.get("raw_greedy") != st.get("action"))
     # Проверяем, отрезала ли змейка хвост ради яблока или при доступной альтернативе
     tail_cut_for_apple = False
     tail_cut_avoidable = False
@@ -112,8 +110,6 @@ def _classify_failure(
     if dead_end_counts and max(dead_end_counts) >= 2 and dead_end_counts[-1] > dead_end_counts[0]:
         dead_end_buildup = True
 
-    if bias_overrides > 0 and not tail_cut_avoidable:
-        return "tail_bias_override"
     if tail_cut_for_apple:
         return "tail_cut_for_apple"
     if tail_cut_avoidable:
@@ -129,7 +125,6 @@ def load_ppo_checkpoint(
     ckpt_path: Path,
     *,
     use_best_net: bool = False,
-    tail_blocked_logit_bias: float | None = None,
 ) -> PPOAgent:
     payload = torch.load(ckpt_path, map_location="cpu")
     if not isinstance(payload, dict):
@@ -157,8 +152,6 @@ def load_ppo_checkpoint(
     raw_labels = payload.get("signal_labels")
     if isinstance(raw_labels, (list, tuple)) and len(raw_labels) > 0:
         kwargs["signal_labels"] = tuple(str(name) for name in raw_labels)
-    if tail_blocked_logit_bias is not None:
-        kwargs["tail_blocked_logit_bias"] = float(tail_blocked_logit_bias)
 
     agent = PPOAgent(**kwargs)
     agent.import_checkpoint(payload)
@@ -184,7 +177,12 @@ def evaluate_ppo(
     episodes = max(1, int(episodes))
     n_slots = min(episodes, max(1, int(batch_size) if batch_size is not None else 32))
     victory_score = board_size * board_size - 3
-    ep_cap = max_steps_cap or (board_size * board_size * 100)
+    default_cap = (
+        max(board_size * board_size * 100, (board_size ** 3) * 4)
+        if board_size >= 30
+        else (board_size * board_size * 100)
+    )
+    ep_cap = max_steps_cap or default_cap
 
     use_ema = bool(getattr(agent, "ema_active", False))
     net = agent.inference_net if use_ema else agent.online_net
@@ -350,15 +348,6 @@ def evaluate_ppo(
             for st in trace:
                 if "ego" not in st and "ego_nhwc" in st:
                     st["ego"] = np.ascontiguousarray(st["ego_nhwc"].transpose(2, 0, 1))
-            if agent.effective_tail_bias() != 0.0:
-                saved_bias = agent.tail_blocked_logit_bias
-                agent.tail_blocked_logit_bias = 0.0
-                for st in trace:
-                    _, _, _, rg = agent.select_best_action(
-                        st["obs"], ego_map=st["ego"], risk_sig=st.get("risk")
-                    )
-                    st["raw_greedy"] = rg
-                agent.tail_blocked_logit_bias = saved_bias
             fclass = _classify_failure(trace, reason, board_size, agent.map_size)
             failure_classes[fclass] += 1
             if len(failure_samples) < 12:
@@ -379,7 +368,6 @@ def evaluate_ppo(
         "seed": seed,
         "map_size": agent.map_size,
         "signal_count": agent.global_signal_count,
-        "tail_bias": round(agent.effective_tail_bias(), 4),
         "victory_score": victory_score,
         "victories": wins,
         "win_rate_pct": round(100.0 * wins / max(1, episodes), 2),
@@ -405,7 +393,6 @@ def cmd_eval(args: argparse.Namespace) -> None:
     agent = load_ppo_checkpoint(
         ckpt,
         use_best_net=args.best,
-        tail_blocked_logit_bias=args.tail_bias,
     )
     report = evaluate_ppo(
         agent,
@@ -429,27 +416,26 @@ def cmd_multiboard(args: argparse.Namespace) -> None:
     sizes = [int(x.strip()) for x in args.boards.split(",") if x.strip()]
     eps_map = {10: args.ep10, 15: args.ep15, 20: args.ep20, 25: args.ep25, 30: args.ep30, 35: args.ep35}
     results = []
-    for bias in ([args.tail_bias] if args.tail_bias is not None else [0.5, 0.0]):
-        agent = load_ppo_checkpoint(ckpt, use_best_net=args.best, tail_blocked_logit_bias=bias)
-        for bs in sizes:
-            ep = eps_map.get(bs, 20)
-            rep = evaluate_ppo(
-                agent,
-                episodes=ep,
-                board_size=bs,
-                seed=args.seed,
-                diagnose_failures=True,
-                batch_size=args.batch_size,
-            )
-            results.append(rep)
-            print(
-                f"[board={bs:>2}x{bs:<2} bias={bias:.1f} ep={ep:>3}] "
-                f"win={rep['win_rate_pct']:>6.2f}% | avg={rep['avg_score']:>6.2f}/{rep['victory_score']} "
-                f"(fill={rep['avg_fill_pct']:>5.1f}%) | p10={rep['p10_score']:>5.1f} min={rep['min_score']:>3} | "
-                f"env={rep['env_ms_per_step']:.3f}ms net={rep['net_ms_per_step']:.3f}ms | "
-                f"fails={rep['failure_classes']}",
-                flush=True,
-            )
+    agent = load_ppo_checkpoint(ckpt, use_best_net=args.best)
+    for bs in sizes:
+        ep = eps_map.get(bs, 20)
+        rep = evaluate_ppo(
+            agent,
+            episodes=ep,
+            board_size=bs,
+            seed=args.seed,
+            diagnose_failures=True,
+            batch_size=args.batch_size,
+        )
+        results.append(rep)
+        print(
+            f"[board={bs:>2}x{bs:<2} ep={ep:>3}] "
+            f"win={rep['win_rate_pct']:>6.2f}% | avg={rep['avg_score']:>6.2f}/{rep['victory_score']} "
+            f"(fill={rep['avg_fill_pct']:>5.1f}%) | p10={rep['p10_score']:>5.1f} min={rep['min_score']:>3} | "
+            f"env={rep['env_ms_per_step']:.3f}ms net={rep['net_ms_per_step']:.3f}ms | "
+            f"fails={rep['failure_classes']}",
+            flush=True,
+        )
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -466,7 +452,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--board-size", type=int, default=10)
     p_eval.add_argument("--episodes", type=int, default=200)
     p_eval.add_argument("--seed", type=int, default=2026)
-    p_eval.add_argument("--tail-bias", type=float, default=None)
     p_eval.add_argument("--batch-size", type=int, default=None)
     p_eval.add_argument("--fast", action="store_true")
     p_eval.add_argument("--out", default=None)
@@ -483,7 +468,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_mb.add_argument("--ep30", type=int, default=8)
     p_mb.add_argument("--ep35", type=int, default=5)
     p_mb.add_argument("--seed", type=int, default=2026)
-    p_mb.add_argument("--tail-bias", type=float, default=None)
     p_mb.add_argument("--batch-size", type=int, default=None)
     p_mb.add_argument("--out", default=None)
     p_mb.set_defaults(func=cmd_multiboard)

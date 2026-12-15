@@ -34,12 +34,18 @@ from snake_lab.dqn import (
 )
 from snake_lab.ppo import (
     PPOAgent,
+    PPO_EARLY_C3_START_UPDATES,
     PPO_POLISH_ENT_START,
+    PPO_POLISH_LOGIT_CAP_COEF,
+    PPO_POLISH_LOGIT_HALF_CAP,
     PPO_POLISH_LR_START,
     PPO_POLISH_MIN_FILL,
+    PPO_SPLIT_APPLE_LOCK_PENALTY,
     ParallelPPORunner,
     build_multiboard_layout,
+    compute_endgame_tb0_logit_cap_loss,
     compute_ppo_v2_shaped_reward,
+    detect_endgame_split_apple_fork,
     format_multiboard_summary,
 )
 from snake_lab.env import SnakeEnv
@@ -150,7 +156,7 @@ class TestAgents(unittest.TestCase):
         self.assertAlmostEqual(float(restored.online_net.fuse[0].weight[0, 0].detach()), 0.15, places=4)
         self.assertAlmostEqual(float(restored.online_net.critic[0].weight[0, 0].detach()), -0.25, places=4)
 
-    def test_ppo_kl_early_stop_tail_soft_bias_and_best_snapshot_protection(self) -> None:
+    def test_ppo_kl_early_stop_unbiased_logits_and_best_snapshot_protection(self) -> None:
         torch.manual_seed(11)
         np.random.seed(11)
         agent = PPOAgent(
@@ -162,9 +168,8 @@ class TestAgents(unittest.TestCase):
             epochs=6,
             lr=0.05,
             target_kl=0.001,
-            tail_blocked_logit_bias=0.5,
         )
-        # Soft preference for non-tail_blocked moves when safe alternative exists
+        # Pure unbiased policy logits: tail_blocked does NOT shift logits externally
         with torch.no_grad():
             agent.online_net.actor[2].weight.zero_()
             agent.online_net.actor[2].bias.zero_()
@@ -172,8 +177,13 @@ class TestAgents(unittest.TestCase):
         sig[TAIL_BLOCKED_START_IDX + 0] = 1.0  # forward tail_blocked; left & right OK
         ego = np.zeros((PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_MAP_SIZE), dtype=np.float32)
         _, probs, _, _ = agent.select_action(sig, ego_map=ego, training=False)
-        self.assertLess(float(probs[0]), float(probs[1]))
-        self.assertLess(float(probs[0]), float(probs[2]))
+        self.assertAlmostEqual(float(probs[0]), float(probs[1]), places=5)
+        self.assertAlmostEqual(float(probs[1]), float(probs[2]), places=5)
+        # Lethal danger masking still suppresses deadly actions cleanly
+        sig[DANGER_START_IDX + 0] = 1.0
+        _, probs_masked, _, _ = agent.select_action(sig, ego_map=ego, training=False)
+        self.assertLess(float(probs_masked[0]), 1e-6)
+        self.assertAlmostEqual(float(probs_masked[1]), 0.5, places=4)
 
         # Large lr + tight target_kl should trigger KL early stopping cleanly
         runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, gru_dim=agent.gru_dim)
@@ -266,16 +276,10 @@ class TestAgents(unittest.TestCase):
         self.assertEqual(len(runner.endgame_failure_buffer), 0)
         self.assertFalse(any(runner.is_replay_env))
 
-    def test_ppo_tail_bias_annealing_board_switch_and_endgame_failure_replay(self) -> None:
-        agent = PPOAgent(device=torch.device("cpu"), tail_blocked_logit_bias=0.5)
-        agent.best_fill_ratio = 0.50
-        self.assertAlmostEqual(agent.effective_tail_bias(), 0.5, places=5)
-        agent.best_fill_ratio = 0.80
-        self.assertAlmostEqual(agent.effective_tail_bias(), 0.25, places=5)
-        agent.best_fill_ratio = 0.90
-        self.assertAlmostEqual(agent.effective_tail_bias(), 0.0, places=5)
-        agent.best_fill_ratio = 0.98
-        self.assertAlmostEqual(agent.effective_tail_bias(), 0.0, places=5)
+    def test_ppo_board_switch_ema_and_endgame_failure_replay(self) -> None:
+        agent = PPOAgent(device=torch.device("cpu"))
+        self.assertFalse(hasattr(agent, "effective_tail_bias"))
+        self.assertFalse(hasattr(agent, "tail_blocked_logit_bias"))
 
         # Board size switch adapts LR/entropy on unseen larger map and preserves per-board fill
         agent.total_updates = 600
@@ -287,7 +291,6 @@ class TestAgents(unittest.TestCase):
         agent.on_board_size_changed(15)
         self.assertAlmostEqual(agent._board_adapt_boost, 1.0, places=4)
         self.assertEqual(agent._critic_warmup_updates, 6)
-        self.assertAlmostEqual(agent.effective_tail_bias(), 0.0, places=5)
         self.assertLessEqual(agent._current_lr(), 1.31e-4)
         self.assertLessEqual(agent._current_ent_coef(), max(ent_before_switch, 0.0031))
 
@@ -335,7 +338,6 @@ class TestAgents(unittest.TestCase):
         batch_agent.polish_updates = 0
         self.assertAlmostEqual(batch_agent._current_lr(), PPO_POLISH_LR_START, places=7)
         self.assertAlmostEqual(batch_agent._current_clip_coef(), 0.12, places=4)
-        self.assertAlmostEqual(batch_agent.effective_tail_bias(), 0.0, places=5)
 
         # Anti-drift: Quality-Gated EMA freezes on drop > 3.5%, and tight endgame rollback fires on -7.5% drop
         drift_agent = PPOAgent(device=torch.device("cpu"))
@@ -791,6 +793,35 @@ class TestAgents(unittest.TestCase):
         restored_explicit.import_checkpoint(explicit_ckpt)
         self.assertTrue(restored_explicit.polish_mode)
 
+        # Multiboard readiness requires ALL active boards >= polish_min_fill (min across active boards)
+        mb_agent = PPOAgent(
+            device=torch.device("cpu"),
+            num_envs=4,
+            rollout_steps=8,
+            chunk_len=4,
+            minibatch_chunks=1,
+            epochs=1,
+            schedule_updates=20.0,
+            polish_start_updates=10,
+            polish_min_fill=PPO_POLISH_MIN_FILL,
+        )
+        mb_agent.total_updates = 25
+        mb_agent.best_fill_ratio = 1.0
+        mb_agent.best_fill_by_board = {10: 1.0, 15: 0.92, 20: 0.45}
+        mb_runner = ParallelPPORunner(4, 10, board_sizes=[10, 10, 15, 20], env_factory=SnakeEnv, gru_dim=mb_agent.gru_dim)
+        mb_agent.set_active_training_boards(mb_runner.slot_boards, primary_board=10)
+        self.assertEqual(mb_agent.polish_readiness_status(), (0.45, 20))
+        self.assertGreaterEqual(mb_agent._current_lr(), PPO_POLISH_LR_START - 1e-9)
+        for _ in range(9):
+            mb_runner.step_alive(mb_agent)
+        self.assertFalse(mb_agent.polish_mode)
+
+        # Switching off multiboard back to single 10x10 (100%) immediately satisfies readiness
+        single_runner = ParallelPPORunner(4, 10, env_factory=SnakeEnv, gru_dim=mb_agent.gru_dim)
+        for _ in range(9):
+            single_runner.step_alive(mb_agent)
+        self.assertTrue(mb_agent.polish_mode)
+
     def test_ppo_custom_signal_schema_decoupled_from_dqn(self) -> None:
         import tempfile
         from tests.eval_ppo import evaluate_ppo, load_ppo_checkpoint
@@ -899,25 +930,99 @@ class TestAgents(unittest.TestCase):
         self.assertEqual(float(np.max(np.abs(agent_r._rb_h_in[0]))), 0.0)
         self.assertTrue(np.all(agent_r._rb_prev_done[0] == 1.0))
 
-        # 3. effective_tail_bias() is frozen for the entire rollout so mid-rollout fill jumps don't distort KL
-        agent_b = PPOAgent(device=torch.device("cpu"), num_envs=4, rollout_steps=8, chunk_len=4, minibatch_chunks=2, epochs=1)
-        agent_b.best_fill_ratio = 0.70
-        agent_b.best_fill_by_board = {10: 0.70}
-        runner_b = ParallelPPORunner(4, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent_b.gru_dim)
-        runner_b.step_alive(agent_b)
-        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.50, places=5)
-        agent_b.best_fill_ratio = 0.92
-        agent_b.best_fill_by_board[10] = 0.92
-        self.assertAlmostEqual(agent_b.effective_tail_bias(), 0.0, places=5)
-        runner_b.step_alive(agent_b)
-        # Still frozen at 0.50 until optimize() finishes
-        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.50, places=5)
-        for _ in range(6):
-            runner_b.step_alive(agent_b)
-        # After optimize(), _rollout_tail_bias is cleared and next rollout picks up 0.0
-        self.assertIsNone(agent_b._rollout_tail_bias)
-        runner_b.step_alive(agent_b)
-        self.assertAlmostEqual(float(agent_b._rollout_tail_bias or 0.0), 0.0, places=5)
+        # 3. C3_pen2_ponr endgame [1,1] split-apple lock fix in polish_mode (2A-v1)
+        # Forward (act=0) eats apple at (5,4) with tcr=0.50 (split), while left (act=1) is safe tb=0 non-apple with tcr=0.67
+        ate_split, skip_tcr, is_split = detect_endgame_split_apple_fork(
+            direction=0,
+            head_pos=(5, 5),
+            food_pos=(5, 4),
+            is_endgame=True,
+            chosen_action=0,
+            dangers_3=(0.0, 0.0, 1.0),
+            tail_blocked_3=(0.0, 0.0, 1.0),
+            tcr_3=(0.50, 0.67, 0.0),
+        )
+        self.assertTrue(ate_split)
+        self.assertFalse(skip_tcr)
+        self.assertTrue(is_split)
+
+        # In polish_mode: suppresses false endgame_merge_bonus AND gives net -2.0 on split apple
+        r_lock, pens_lock = compute_ppo_v2_shaped_reward(
+            APPLE_REWARD,
+            "apple",
+            95,
+            (False, False, -1, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=True,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=0,
+            done=False,
+            use_2a_v1_shaping=True,
+            ate_split_with_better_alt=ate_split,
+            skipped_split_apple_for_tcr=skip_tcr,
+            is_split_after_chosen=is_split,
+        )
+        self.assertAlmostEqual(r_lock, -float(PPO_SPLIT_APPLE_LOCK_PENALTY), places=5)
+        self.assertIn("split_apple_lock", pens_lock)
+
+        # Under critical hunger, split apple lock penalty is exempted (still suppresses fake merge)
+        r_hungry, pens_hungry = compute_ppo_v2_shaped_reward(
+            APPLE_REWARD,
+            "apple",
+            95,
+            (False, False, -1, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=True,
+            is_hunger_critical=True,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=0,
+            done=False,
+            use_2a_v1_shaping=True,
+            ate_split_with_better_alt=ate_split,
+            skipped_split_apple_for_tcr=skip_tcr,
+            is_split_after_chosen=is_split,
+        )
+        self.assertAlmostEqual(r_hungry, float(APPLE_REWARD), places=5)
+        self.assertNotIn("split_apple_lock", pens_hungry)
+
+        # Choosing the saving skip move (act=1, tcr=0.67 > 0.50) waives TAIL_CLOSE_PENALTY
+        ate_s2, skip_s2, _ = detect_endgame_split_apple_fork(
+            direction=0,
+            head_pos=(5, 5),
+            food_pos=(5, 4),
+            is_endgame=True,
+            chosen_action=1,
+            dangers_3=(0.0, 0.0, 1.0),
+            tail_blocked_3=(0.0, 0.0, 1.0),
+            tcr_3=(0.50, 0.67, 0.0),
+        )
+        self.assertFalse(ate_s2)
+        self.assertTrue(skip_s2)
+        r_skip, pens_skip = compute_ppo_v2_shaped_reward(
+            0.0,
+            "step",
+            95,
+            (False, True, 2, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=False,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=2,
+            done=False,
+            use_2a_v1_shaping=True,
+            ate_split_with_better_alt=ate_s2,
+            skipped_split_apple_for_tcr=skip_s2,
+            is_split_after_chosen=True,
+        )
+        self.assertAlmostEqual(r_skip, 0.0, places=5)
+        self.assertNotIn("tail_close", pens_skip)
 
         # 4. Switching 15x15 -> 10x10 must recalibrate best_avg_score to 10x10 scale
         agent_sw = PPOAgent(device=torch.device("cpu"))
@@ -938,6 +1043,161 @@ class TestAgents(unittest.TestCase):
         runner_pol = ParallelPPORunner(4, 10, env_factory=SnakeEnv, gru_dim=agent_pol.gru_dim)
         runner_pol.step_alive(agent_pol, should_abort=lambda: True)
         self.assertEqual(runner_pol._polish_sweep_idx, 2)
+
+    def test_ppo_early_c3_and_soft_a1b_endgame_logit_cap(self) -> None:
+        from snake_lab.backend import PPO_ARCH_SIGNATURE
+        from snake_lab.telemetry import build_reward_rules_payload
+
+        # Defaults & arch signature stability
+        self.assertEqual(PPO_EARLY_C3_START_UPDATES, 2000)
+        self.assertAlmostEqual(PPO_POLISH_LOGIT_CAP_COEF, 0.002, places=6)
+        self.assertAlmostEqual(PPO_POLISH_LOGIT_HALF_CAP, 3.0, places=6)
+        self.assertEqual(
+            PPO_ARCH_SIGNATURE,
+            "ppo_v2_mingru96_s2_rb1_c20_32_f64_map6x19_sig48_a3aa4e91",
+        )
+
+        # 1. Early C3 active in base phase (use_2a_v1_shaping=False, use_c3_shaping=True)
+        #    Must apply split_apple_lock (-2 net) and suppress false merge, WITHOUT adding 2A-v1 voluntary_tb penalty
+        r_c3_base, pens_c3_base = compute_ppo_v2_shaped_reward(
+            APPLE_REWARD,
+            "apple",
+            95,
+            (False, False, -1, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=True,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=0,
+            done=False,
+            voluntary_tb=True,
+            use_2a_v1_shaping=False,
+            use_c3_shaping=True,
+            ate_split_with_better_alt=True,
+            skipped_split_apple_for_tcr=False,
+            is_split_after_chosen=True,
+        )
+        self.assertAlmostEqual(r_c3_base, -float(PPO_SPLIT_APPLE_LOCK_PENALTY), places=5)
+        self.assertIn("split_apple_lock", pens_c3_base)
+        self.assertNotIn("tail_loss", pens_c3_base)
+
+        # Waives tail_close on saving skip move in base + C3
+        r_skip_base, pens_skip_base = compute_ppo_v2_shaped_reward(
+            0.0,
+            "step",
+            95,
+            (False, True, 2, False),
+            is_endgame=True,
+            is_pocket_split=False,
+            is_pocket_merge=False,
+            is_hunger_critical=False,
+            food_reachable=True,
+            old_food_dist=1,
+            new_food_dist=2,
+            done=False,
+            use_2a_v1_shaping=False,
+            use_c3_shaping=True,
+            ate_split_with_better_alt=False,
+            skipped_split_apple_for_tcr=True,
+            is_split_after_chosen=True,
+        )
+        self.assertAlmostEqual(r_skip_base, 0.0, places=5)
+        self.assertNotIn("tail_close", pens_skip_base)
+
+        # Death invariant: non-victory death still returns exact raw_reward with no extra penalties
+        r_death, pens_death = compute_ppo_v2_shaped_reward(
+            -35.0,
+            "starvation",
+            95,
+            (True, True, 1, True),
+            is_endgame=True,
+            is_pocket_split=True,
+            is_pocket_merge=False,
+            is_hunger_critical=True,
+            food_reachable=False,
+            old_food_dist=2,
+            new_food_dist=2,
+            done=True,
+            use_2a_v1_shaping=False,
+            use_c3_shaping=True,
+            ate_split_with_better_alt=True,
+        )
+        self.assertAlmostEqual(r_death, -35.0, places=5)
+        self.assertEqual(pens_death, [])
+
+        # 2. Soft A1b_eg_tb0 logit cap loss properties
+        agent = PPOAgent(device=torch.device("cpu"), num_envs=2, rollout_steps=8, chunk_len=4, minibatch_chunks=2)
+        eg_idx = agent._endgame_idx
+        assert eg_idx is not None and agent._danger_idx is not None and agent._tail_blocked_idx is not None
+        sig_dim = agent.global_signal_count
+
+        # (a) Non-endgame: zero loss even for huge logits
+        sig_mid = torch.zeros((2, 1, sig_dim), dtype=torch.float32)
+        logits_huge = torch.tensor([[[12.0, -12.0, 0.0]], [[15.0, -15.0, 0.0]]], dtype=torch.float32, requires_grad=True)
+        loss_mid = compute_endgame_tb0_logit_cap_loss(
+            logits_huge,
+            sig_mid,
+            danger_idx=agent._danger_idx,
+            tb_idx=agent._tail_blocked_idx,
+            endgame_idx=eg_idx,
+            margin_half_cap=3.0,
+        )
+        self.assertAlmostEqual(float(loss_mid.item()), 0.0, places=6)
+
+        # (b) Endgame with only 1 tb=0 action (action 0 safe tb=0, action 1 tb=1, action 2 danger): must NOT compress tb=0 vs tb=1
+        sig_one_tb0 = torch.zeros((1, 1, sig_dim), dtype=torch.float32)
+        sig_one_tb0[0, 0, eg_idx] = 1.0
+        sig_one_tb0[0, 0, agent._tail_blocked_idx[1]] = 1.0
+        sig_one_tb0[0, 0, agent._danger_idx[2]] = 1.0
+        logits_one = torch.tensor([[[10.0, -10.0, -5.0]]], dtype=torch.float32, requires_grad=True)
+        loss_one = compute_endgame_tb0_logit_cap_loss(
+            logits_one,
+            sig_one_tb0,
+            danger_idx=agent._danger_idx,
+            tb_idx=agent._tail_blocked_idx,
+            endgame_idx=eg_idx,
+            margin_half_cap=3.0,
+        )
+        self.assertAlmostEqual(float(loss_one.item()), 0.0, places=6)
+
+        # (c) Endgame with 2 tb=0 actions (0, 1) and 1 tb=1 action (2): compresses ONLY (0, 1), zero grad on action 2
+        sig_two_tb0 = torch.zeros((1, 1, sig_dim), dtype=torch.float32)
+        sig_two_tb0[0, 0, eg_idx] = 1.0
+        sig_two_tb0[0, 0, agent._tail_blocked_idx[2]] = 1.0
+        logits_two = torch.tensor([[[8.0, -8.0, -20.0]]], dtype=torch.float32, requires_grad=True)
+        loss_two = compute_endgame_tb0_logit_cap_loss(
+            logits_two,
+            sig_two_tb0,
+            danger_idx=agent._danger_idx,
+            tb_idx=agent._tail_blocked_idx,
+            endgame_idx=eg_idx,
+            margin_half_cap=3.0,
+        )
+        self.assertGreater(float(loss_two.item()), 0.0)
+        loss_two.backward()
+        assert logits_two.grad is not None
+        self.assertGreater(float(logits_two.grad[0, 0, 0].item()), 0.0)
+        self.assertLess(float(logits_two.grad[0, 0, 1].item()), 0.0)
+        self.assertAlmostEqual(float(logits_two.grad[0, 0, 2].item()), 0.0, places=6)
+
+        # (d) End-to-end polish optimize step with soft A1b active
+        agent.polish_mode = True
+        agent.total_updates = 7324
+        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent.gru_dim)
+        runner._polish_mining_initialized = True
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertGreaterEqual(agent.total_updates, 7325)
+        self.assertTrue(np.isfinite(agent.last_loss))
+
+        # (e) UI reward rules payload reflects early C3 in base mode and full rules in polish mode
+        rules_early = build_reward_rules_payload("ppo", "ai", polish_mode=False, c3_active=True)
+        self.assertTrue(any(p["id"] == "split_apple_lock" for p in rules_early["penalties"]))
+        self.assertIn("u2000", rules_early["note"])
+        rules_polish = build_reward_rules_payload("ppo", "ai", polish_mode=True, c3_active=True)
+        self.assertIn("soft A1b", rules_polish["note"])
 
 
 if __name__ == "__main__":

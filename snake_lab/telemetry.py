@@ -17,6 +17,7 @@ from .config import (
     PPO_CRITICAL_HUNGER_PENALTY,
     PPO_FOOD_STEP_AWAY_PENALTY,
     PPO_FOOD_STEP_CLOSER_BONUS,
+    PPO_SPLIT_APPLE_LOCK_PENALTY,
     PPO_VICTORY_EXTRA_BONUS,
     REWARD_CATALOG,
     STEP_REASON_ORDER,
@@ -225,9 +226,17 @@ def _format_rule_value(value: Any, prefix: str = "") -> str:
     return str(value)
 
 
-def build_reward_rules_payload(agent_kind: str = "dqn", mode: str = "ai") -> dict[str, Any]:
+def build_reward_rules_payload(
+    agent_kind: str = "dqn",
+    mode: str = "ai",
+    *,
+    polish_mode: bool = False,
+    c3_active: bool = False,
+) -> dict[str, Any]:
     is_smart = str(mode) == "smart"
     is_ppo = (not is_smart) and str(agent_kind) == "ppo"
+    is_ppo_polish = is_ppo and bool(polish_mode)
+    is_ppo_c3 = is_ppo and (is_ppo_polish or bool(c3_active))
 
     base_victory = float(REWARD_CATALOG.get("victory", {}).get("value", 10.0))
     bonuses: list[dict[str, Any]] = [
@@ -253,7 +262,11 @@ def build_reward_rules_payload(agent_kind: str = "dqn", mode: str = "ai") -> dic
             "label": "Слияние",
             "short_label": "Слияние",
             "value": _format_rule_value(ENDGAME_MERGE_BONUS, prefix="+"),
-            "formula": "Объединение изолированных карманов в эндшпиле",
+            "formula": (
+                "Объединение карманов в эндшпиле (кроме расколотых яблок)"
+                if is_ppo_c3
+                else "Объединение изолированных карманов в эндшпиле"
+            ),
             "active": True,
         })
     if is_ppo:
@@ -279,14 +292,30 @@ def build_reward_rules_payload(agent_kind: str = "dqn", mode: str = "ai") -> dic
         for penalty_id, item in PENALTY_CATALOG.items():
             if item.get("show_in_ui", True) is False:
                 continue
-            penalties.append({
+            entry: dict[str, Any] = {
                 "id": penalty_id,
                 "label": item.get("label", penalty_id),
                 "short_label": item.get("short_label", penalty_id),
                 "value": _format_rule_value(item.get("value")),
                 "active": True,
-            })
+            }
+            if is_ppo_polish and penalty_id == "tail_loss":
+                entry["formula"] = "Polish 2A-v1: включая добровольные tb=1 яблоки"
+                entry["polish"] = True
+            elif is_ppo_c3 and penalty_id == "tail_close":
+                entry["formula"] = "C3: снимается при спасительном пропуске расколотого яблока"
+            penalties.append(entry)
         if is_ppo:
+            if is_ppo_c3:
+                penalties.append({
+                    "id": "split_apple_lock",
+                    "label": "Яблоко в замок",
+                    "short_label": "Замок",
+                    "value": _format_rule_value(-PPO_SPLIT_APPLE_LOCK_PENALTY),
+                    "formula": "C3 (с u2000): нетто -2 (-6 поверх +4) за расколотое яблоко при наличии безопасного обхода с большим tcr",
+                    "active": True,
+                    "polish": is_ppo_polish,
+                })
             penalties.append({
                 "id": "hunger_critical",
                 "label": "Крит. голод",
@@ -304,10 +333,19 @@ def build_reward_rules_payload(agent_kind: str = "dqn", mode: str = "ai") -> dic
                 "active": True,
             })
 
+    note = ""
+    if is_smart:
+        note = "Только инференс .h5 — модель не обучается."
+    elif is_ppo_polish:
+        note = "Polish: активны 2A-v1 (tb=1 яблоки) + C3 (замки [1,1]) + soft A1b (сжатие tb=0 логитов в эндшпиле)."
+    elif is_ppo_c3:
+        note = "База + C3 (с u2000): активна защита от замков [1,1] в эндшпиле."
+
     return {
         "bonuses": bonuses,
         "penalties": penalties,
-        "note": "Только инференс .h5 — модель не обучается." if is_smart else "",
+        "note": note,
+        "polish_mode": is_ppo_polish,
     }
 
 

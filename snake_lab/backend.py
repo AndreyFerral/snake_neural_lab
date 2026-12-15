@@ -117,9 +117,11 @@ from .dqn import (
 )
 from .ppo import (
     PPOAgent,
+    PPO_POLISH_DURATION_UPDATES,
     ParallelPPORunner,
     build_multiboard_layout,
     compute_ppo_v2_shaped_reward,
+    detect_endgame_split_apple_fork,
     format_multiboard_summary,
 )
 from .storage import (
@@ -810,6 +812,8 @@ class SnakeWebBackend:
                 env_factory=SnakeEnv,
                 action_labels=MODEL_ACTION_LABELS,
             )
+            if isinstance(self.agent, PPOAgent):
+                self.agent.set_active_training_boards(self.training_runner.slot_boards, primary_board=target_size)
         else:
             self.training_runner = None
         self.training_display_index = 0
@@ -1062,6 +1066,25 @@ class SnakeWebBackend:
             not ((d0 and tb0 and p0) or (d1 and tb1 and p1) or (d2 and tb2 and p2))
         )
 
+        ate_split_with_better_alt = False
+        skipped_split_apple_for_tcr = False
+        is_split_after_chosen = False
+        tcr_idx = self.agent._tcr_idx
+        if bool(self.agent.polish_mode) and tcr_idx is not None and state.size > max(tcr_idx):
+            tcr_3 = (float(state[tcr_idx[0]]), float(state[tcr_idx[1]]), float(state[tcr_idx[2]]))
+            ate_split_with_better_alt, skipped_split_apple_for_tcr, is_split_after_chosen = (
+                detect_endgame_split_apple_fork(
+                    self.game.direction,
+                    self.game.snake[0],
+                    self.game.food,
+                    is_endgame,
+                    act,
+                    risk_state[DANGER_START_IDX : DANGER_START_IDX + 3],
+                    risk_state[TAIL_BLOCKED_START_IDX : TAIL_BLOCKED_START_IDX + 3],
+                    tcr_3,
+                )
+            )
+
         abs_dir = relative_to_absolute(self.game.direction, act)
         _, reward, done, info = self.game.step(abs_dir, return_obs=False)
         reason = str(info["reason"])
@@ -1082,6 +1105,9 @@ class SnakeWebBackend:
             voluntary_tb=voluntary_tb,
             tb_conflict_partition=tb_conflict_partition,
             use_2a_v1_shaping=bool(self.agent.polish_mode),
+            ate_split_with_better_alt=ate_split_with_better_alt,
+            skipped_split_apple_for_tcr=skipped_split_apple_for_tcr,
+            is_split_after_chosen=is_split_after_chosen,
         )
         all_penalties = [str(item) for item in info.get("penalty_reasons", [])] + extra_penalties
         step_num = int(info.get("steps", self.game.step_count))
@@ -1597,7 +1623,19 @@ class SnakeWebBackend:
         record_decision_stat(self.decision_stats, section, key)
 
     def _reward_rules_payload(self) -> dict[str, Any]:
-        return build_reward_rules_payload(agent_kind=self.agent_kind, mode=self.mode)
+        is_ppo = self.agent_kind == "ppo"
+        polish_active = bool(getattr(self.agent, "polish_mode", False)) if is_ppo else False
+        early_c3_start = int(getattr(self.agent, "early_c3_start_updates", 2000)) if is_ppo else -1
+        c3_active = bool(
+            polish_active
+            or (is_ppo and early_c3_start >= 0 and int(getattr(self.agent, "total_updates", 0)) >= early_c3_start)
+        )
+        return build_reward_rules_payload(
+            agent_kind=self.agent_kind,
+            mode=self.mode,
+            polish_mode=polish_active,
+            c3_active=c3_active,
+        )
 
     def _active_context_payload(self) -> dict[str, object]:
         return {
@@ -3008,7 +3046,15 @@ class SnakeWebBackend:
             "value_estimate": float(getattr(self.agent, "last_value", 0.0)) if is_ppo else 0.0,
             "entropy": float(getattr(self.agent, "last_entropy", 0.0)) if is_ppo else 0.0,
             "best_fill_ratio": float(getattr(self.agent, "best_fill_ratio", 0.0)) if is_ppo else 0.0,
-            "effective_tail_bias": float(self.agent.effective_tail_bias()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
+            "global_best_fill": float(self.agent._global_best_fill()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
+            "polish_readiness_fill": float(self.agent.polish_readiness_fill()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
+            "polish_waiting_board": int(self.agent.polish_readiness_status()[1] or 0) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0,
+            "polish_mode": bool(getattr(self.agent, "polish_mode", False)) if is_ppo else False,
+            "polish_updates": int(getattr(self.agent, "polish_updates", 0)) if is_ppo else 0,
+            "polish_start_updates": int(getattr(self.agent, "polish_start_updates", 0)) if is_ppo else 0,
+            "polish_duration_updates": int(PPO_POLISH_DURATION_UPDATES) if is_ppo else 0,
+            "polish_min_fill": float(getattr(self.agent, "polish_min_fill", 0.0)) if is_ppo else 0.0,
+            "ppo_lr": float(self.agent._current_lr()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
             "eval_running": bool(self._eval_running),
             "eval_progress": (
                 dict(self._eval_progress)
@@ -3365,7 +3411,6 @@ class SnakeWebBackend:
                     resblocks=self.agent.resblocks,
                     hidden1=self.agent.hidden1,
                     hidden2=self.agent.hidden2,
-                    tail_blocked_logit_bias=0.0,
                 )
                 with self.agent._inference_lock:
                     snap_weights = {k: v.detach().cpu().clone() for k, v in self.agent.inference_net.state_dict().items()}

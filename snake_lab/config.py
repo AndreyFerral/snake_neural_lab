@@ -75,6 +75,7 @@ PPO_VICTORY_EXTRA_BONUS = 20.0
 PPO_CRITICAL_HUNGER_PENALTY = 0.05
 PPO_FOOD_STEP_CLOSER_BONUS = 0.03
 PPO_FOOD_STEP_AWAY_PENALTY = 0.04
+PPO_SPLIT_APPLE_LOCK_PENALTY = 2.0
 
 CPU_BATCH_SIZE = 64
 HIDDEN_LAYER_1 = 64
@@ -289,6 +290,7 @@ REASON_LABELS = {
     "tail_loss": "Потеря хвоста",
     "tail_close": "Близко к хвосту",
     "pocket_split": "Разрыв карманов",
+    "split_apple_lock": "Яблоко в замок",
 }
 
 SIGNAL_LABELS = {
