@@ -102,6 +102,7 @@ PPO_POLISH_MINE_INTERVAL = 300
 PPO_EARLY_C3_START_UPDATES = 2000
 PPO_POLISH_LOGIT_CAP_COEF = 0.002
 PPO_POLISH_LOGIT_HALF_CAP = 3.0
+PPO_USE_SYMLOG_CRITIC = True
 PPO_SPLIT_APPLE_TCR_MARGIN = 0.02
 PPO_SPLIT_APPLE_TCR_MAX = 0.999
 
@@ -201,6 +202,22 @@ def compute_endgame_tb0_logit_cap_loss(
     overflow = F.relu(z_dev - float(margin_half_cap))
     multi_valid_cnt = active_mask.to(logits_seq.dtype).sum().clamp_min(16.0)
     return (overflow * overflow).sum() / multi_valid_cnt
+
+
+def symlog_torch(x: torch.Tensor) -> torch.Tensor:
+    """Сжимающее преобразование DreamerV3: sign(x) * ln(|x| + 1)."""
+    return torch.sign(x) * torch.log1p(torch.abs(x))
+
+
+def symexp_torch(x: torch.Tensor) -> torch.Tensor:
+    """Обратное преобразование symexp с безопасным ограничением экспоненты."""
+    return torch.sign(x) * torch.expm1(torch.abs(x).clamp_max(12.0))
+
+
+def symexp_np(x: np.ndarray) -> np.ndarray:
+    """NumPy-версия symexp для оценки значений критика в GAE и UI."""
+    arr = np.asarray(x, dtype=np.float32)
+    return (np.sign(arr) * np.expm1(np.minimum(np.abs(arr), np.float32(12.0)))).astype(np.float32, copy=False)
 
 
 def _evaluate_ppo_pre_step_risks(
@@ -408,6 +425,7 @@ class PPOAgent:
         early_c3_start_updates: int = PPO_EARLY_C3_START_UPDATES,
         polish_logit_cap_coef: float = PPO_POLISH_LOGIT_CAP_COEF,
         polish_logit_cap_half: float = PPO_POLISH_LOGIT_HALF_CAP,
+        use_symlog_critic: bool = PPO_USE_SYMLOG_CRITIC,
     ) -> None:
         self.device = _normalize_torch_device(device)
         if self.device.type == "cpu" and hasattr(torch, "set_flush_denormal"):
@@ -486,6 +504,7 @@ class PPOAgent:
         self.early_c3_start_updates = int(early_c3_start_updates)
         self.polish_logit_cap_coef = float(polish_logit_cap_coef)
         self.polish_logit_cap_half = float(polish_logit_cap_half)
+        self.use_symlog_critic = bool(use_symlog_critic)
 
         net_kwargs = {
             "sig_dim": self.global_signal_count,
@@ -1080,7 +1099,11 @@ class PPOAgent:
         masked_logits = self._masked_policy_logits(logits, sig_t)
         probs = torch.softmax(masked_logits, dim=-1)
         greedy_action = int(torch.argmax(probs[0]).item())
-        self.last_value = float(value[0].item()) if value.numel() else 0.0
+        raw_val = float(value[0].item()) if value.numel() else 0.0
+        if self.use_symlog_critic:
+            self.last_value = float(math.copysign(math.expm1(min(abs(raw_val), 12.0)), raw_val))
+        else:
+            self.last_value = raw_val
 
         if training:
             dist = Categorical(probs=probs, validate_args=False)
@@ -1253,10 +1276,13 @@ class PPOAgent:
         else:
             actions = greedy
         log_probs = log_probs_all[np.arange(bsz), actions].astype(np.float32, copy=False)
+        values_out = values_np.astype(np.float32, copy=False)
+        if self.use_symlog_critic:
+            values_out = symexp_np(values_out)
         return (
             actions,
             log_probs,
-            values_np.astype(np.float32, copy=False),
+            values_out,
             probs.astype(np.float32, copy=False),
             greedy,
             h_next,
@@ -1287,7 +1313,8 @@ class PPOAgent:
             else:
                 graph_entry["h_buf"].copy_(h_in)
             graph_entry["graph"].replay()
-            return graph_entry["out_val"].cpu().numpy().astype(np.float32, copy=False)
+            vals_np = graph_entry["out_val"].cpu().numpy().astype(np.float32, copy=False)
+            return symexp_np(vals_np) if self.use_symlog_critic else vals_np
         sig_t = torch.from_numpy(states).to(self.device)
         if maps_nhwc is not None:
             map_t = torch.from_numpy(maps_nhwc).permute(0, 3, 1, 2).to(self.device)
@@ -1300,7 +1327,8 @@ class PPOAgent:
         else:
             h_in = h_in.to(self.device)
         _, values_t, _ = self._fast_step_eval(sig_t, map_t, h_in)
-        return values_t.cpu().numpy().astype(np.float32, copy=False)
+        vals_np = values_t.cpu().numpy().astype(np.float32, copy=False)
+        return symexp_np(vals_np) if self.use_symlog_critic else vals_np
 
     def effective_rollout_steps(self) -> int:
         return self.rollout_steps
@@ -1537,10 +1565,20 @@ class PPOAgent:
                 pg2 = -adv_mb * torch.clamp(ratio, 1.0 - cur_clip, 1.0 + cur_clip)
                 pg_loss = torch.max(pg1, pg2).mean()
 
-                v_clipped = old_val_mb + torch.clamp(new_vals - old_val_mb, -eff_vf_clip, eff_vf_clip)
-                v_unclipped = F.smooth_l1_loss(new_vals, ret_mb, beta=1.0, reduction="none")
-                v_loss_clip = F.smooth_l1_loss(v_clipped, ret_mb, beta=1.0, reduction="none")
-                v_loss = torch.max(v_unclipped, v_loss_clip).mean()
+                if self.use_symlog_critic:
+                    ret_target = symlog_torch(ret_mb)
+                    old_target = symlog_torch(old_val_mb)
+                    v_clipped = old_target + torch.clamp(new_vals - old_target, -eff_vf_clip, eff_vf_clip)
+                    v_unclipped = F.smooth_l1_loss(new_vals, ret_target, beta=1.0, reduction="none")
+                    v_loss_clip = F.smooth_l1_loss(v_clipped, ret_target, beta=1.0, reduction="none")
+                    v_loss = torch.max(v_unclipped, v_loss_clip).mean()
+                    val_mean_t = symexp_torch(new_vals.detach()).mean()
+                else:
+                    v_clipped = old_val_mb + torch.clamp(new_vals - old_val_mb, -eff_vf_clip, eff_vf_clip)
+                    v_unclipped = F.smooth_l1_loss(new_vals, ret_mb, beta=1.0, reduction="none")
+                    v_loss_clip = F.smooth_l1_loss(v_clipped, ret_mb, beta=1.0, reduction="none")
+                    v_loss = torch.max(v_unclipped, v_loss_clip).mean()
+                    val_mean_t = new_vals.detach().mean()
 
                 if critic_only:
                     loss = self.vf_coef * v_loss
@@ -1567,7 +1605,7 @@ class PPOAgent:
                 vf_t.add_(v_loss.detach())
                 ent_t.add_(entropy.detach())
                 kl_t.add_(approx_kl_t)
-                val_t.add_(new_vals.detach().mean())
+                val_t.add_(val_mean_t)
                 updates_in_opt += 1
             if early_stopped:
                 break
@@ -1685,6 +1723,8 @@ class PPOAgent:
         masked_np = self._masked_policy_logits_np(logits_np, sig_np)
         probs_np = self._softmax_np(masked_np)
         val_np = activations["value"].detach().cpu().numpy().astype(np.float32).reshape(-1)
+        if self.use_symlog_critic:
+            val_np = symexp_np(val_np)
         self.last_value = float(val_np[0]) if val_np.size else 0.0
         return {
             "input": activations["input"].detach().cpu().numpy().astype(np.float32),
@@ -1721,6 +1761,7 @@ class PPOAgent:
             "total_updates": int(self.total_updates),
             "polish_mode": bool(self.polish_mode),
             "polish_updates": int(self.polish_updates),
+            "value_transform": "symlog" if self.use_symlog_critic else "linear",
             "last_loss": float(self.last_loss),
             "last_policy_loss": float(self.last_policy_loss),
             "last_value_loss": float(self.last_value_loss),
@@ -1827,7 +1868,10 @@ class PPOAgent:
         self._episodes_since_best_check = 0
         self._degradation_streak = 0
         self._board_adapt_boost = 0.0
-        self._critic_warmup_updates = 0
+        ckpt_vt = str(payload.get("value_transform", "linear") or "linear")
+        self._critic_warmup_updates = (
+            6 if (self.use_symlog_critic and ckpt_vt != "symlog" and self.total_updates > 0) else 0
+        )
         self._post_restore_cooldown = 0
         self._policy_restore_gen += 1
         raw_labels = payload.get("signal_labels")
@@ -1848,6 +1892,7 @@ class PPOAgent:
             )
             self._hunger_critical_idx = self._label_to_idx.get("hunger_critical")
             self._hunger_ratio_idx = self._label_to_idx.get("hunger_ratio")
+            self._endgame_idx = self._label_to_idx.get("endgame")
             if all(name in PPO_FEATURE_ID_BY_NAME for name in self.signal_labels):
                 self.feature_ids_array = np.asarray(ppo_feature_indices(self.signal_labels), dtype=np.int32)
             else:

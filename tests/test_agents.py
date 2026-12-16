@@ -41,12 +41,16 @@ from snake_lab.ppo import (
     PPO_POLISH_LR_START,
     PPO_POLISH_MIN_FILL,
     PPO_SPLIT_APPLE_LOCK_PENALTY,
+    PPO_USE_SYMLOG_CRITIC,
     ParallelPPORunner,
     build_multiboard_layout,
     compute_endgame_tb0_logit_cap_loss,
     compute_ppo_v2_shaped_reward,
     detect_endgame_split_apple_fork,
     format_multiboard_summary,
+    symexp_np,
+    symexp_torch,
+    symlog_torch,
 )
 from snake_lab.env import SnakeEnv
 
@@ -1198,6 +1202,53 @@ class TestAgents(unittest.TestCase):
         self.assertIn("u2000", rules_early["note"])
         rules_polish = build_reward_rules_payload("ppo", "ai", polish_mode=True, c3_active=True)
         self.assertIn("soft A1b", rules_polish["note"])
+
+    def test_ppo_symlog_critic_and_legacy_checkpoint_warmup(self) -> None:
+        self.assertTrue(PPO_USE_SYMLOG_CRITIC)
+        vals = torch.tensor([-3.5, -1.0, 0.0, 1.0, 3.4], dtype=torch.float32)
+        roundtrip = symexp_torch(symlog_torch(vals))
+        self.assertTrue(torch.allclose(roundtrip, vals, atol=1e-5))
+        # Clamp safety against overflow
+        self.assertTrue(torch.isfinite(symexp_torch(torch.tensor([100.0, -100.0]))).all())
+        self.assertTrue(np.isfinite(symexp_np(np.array([100.0, -100.0], dtype=np.float32))).all())
+
+        # Symlog critic converts raw head output via symexp in estimate_values / select_batch_actions / snapshot
+        agent = PPOAgent(device=torch.device("cpu"), num_envs=2, rollout_steps=8, chunk_len=4, minibatch_chunks=2)
+        self.assertTrue(agent.use_symlog_critic)
+        with torch.no_grad():
+            agent.online_net.critic[2].weight.zero_()
+            agent.online_net.critic[2].bias.fill_(1.0)
+        sig = np.zeros((2, agent.global_signal_count), dtype=np.float32)
+        ego = np.zeros((2, PPO_MAP_CHANNELS, PPO_MAP_SIZE, PPO_MAP_SIZE), dtype=np.float32)
+        expected_v = float(np.expm1(1.0))
+        est = agent.estimate_values(sig, ego)
+        self.assertAlmostEqual(float(est[0]), expected_v, places=4)
+        _, _, batch_v, _, _, _ = agent.select_batch_actions(sig, ego, training=False)
+        self.assertAlmostEqual(float(batch_v[0]), expected_v, places=4)
+        snap = agent.snapshot(sig[0], ego[0])
+        self.assertAlmostEqual(float(snap["value"][0]), expected_v, places=4)
+        self.assertAlmostEqual(agent.last_value, expected_v, places=4)
+
+        # Optimize step with symlog critic stays finite and exports value_transform="symlog"
+        runner = ParallelPPORunner(2, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent.gru_dim)
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertGreaterEqual(agent.total_updates, 1)
+        self.assertTrue(np.isfinite(agent.last_loss))
+        ckpt = agent.export_checkpoint()
+        self.assertEqual(ckpt["value_transform"], "symlog")
+
+        # Loading a symlog checkpoint keeps critic warmup at 0
+        restored = PPOAgent(device=torch.device("cpu"))
+        restored.import_checkpoint(ckpt)
+        self.assertEqual(restored._critic_warmup_updates, 0)
+
+        # Loading a legacy linear-critic checkpoint (missing value_transform) activates 6-update critic warmup
+        legacy_ckpt = dict(ckpt)
+        legacy_ckpt.pop("value_transform", None)
+        restored_legacy = PPOAgent(device=torch.device("cpu"))
+        restored_legacy.import_checkpoint(legacy_ckpt)
+        self.assertEqual(restored_legacy._critic_warmup_updates, 6)
 
 
 if __name__ == "__main__":
