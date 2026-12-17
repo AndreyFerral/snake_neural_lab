@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import select
 import socket
 from functools import partial
 from http import HTTPStatus
@@ -124,7 +125,7 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
         self.send_response_only(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.close_connection = True
@@ -138,6 +139,13 @@ class SnakeRequestHandler(SimpleHTTPRequestHandler):
             self.wfile.flush()
 
             while not self.backend.stop_event.is_set():
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0.0)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                        break
+                except (OSError, ValueError):
+                    break
+
                 next_seq, frame_bytes = self.backend.wait_next_frame_bytes(last_seq, timeout=0.25)
                 if self.backend.stop_event.is_set():
                     break

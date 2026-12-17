@@ -133,6 +133,7 @@ class SnakeLabApp {
     this.networkHoverState = null;
     this.networkHitCache = { signals: [], hidden1: [], hidden2: [], outputs: [] };
     this.lastChartRenderSignature = "";
+    this.lastChartRenderedPointsCount = -1;
     this.lastSnapshotRenderSignature = "";
     this.lastGameRenderTime = 0;
     this.lastRewardRulesMarkup = "";
@@ -161,17 +162,13 @@ class SnakeLabApp {
     this.resetConfirmArmed = false;
     this.resetConfirmTimer = null;
 
-    // Внедрение офскрин-рендеринга для кэширования сетки и градиента
-    this.gameBgCanvas = document.createElement("canvas");
-    this.gameBgCtx = this.gameBgCanvas.getContext("2d");
     this.boardLayout = { boardX: 0, boardY: 0, boardSize: 0, cell: 0 };
-    this.bgDrawn = false;
 
+    // Открываем панель визуализации до инициализации наблюдателей, чтобы размеры измерялись корректно
+    this.setHidden(this.networkPanel, false);
     this.canvasDimensions = new WeakMap();
     this.initResizeObserver();
     this.initNetworkPanelObserver();
-
-    this.setHidden(this.networkPanel, false);
     this.setDecisionText("Подключение к Python backend...");
     this.bindEvents();
     this.refreshState();
@@ -184,17 +181,32 @@ class SnakeLabApp {
     return canvas ? canvas.getContext("2d") : null;
   }
 
+  syncCanvasDimension(canvas, fallback = false) {
+    if (!canvas) return;
+    const cw = Math.round(canvas.clientWidth || 0);
+    const ch = Math.round(canvas.clientHeight || 0);
+    if (cw > 2 && ch > 2) {
+      this.canvasDimensions.set(canvas, { width: cw, height: ch, dirty: true, dpr: 0 });
+    } else if (fallback) {
+      this.canvasDimensions.set(canvas, { width: canvas.width || 300, height: canvas.height || 150, dirty: true, dpr: 0 });
+    } else {
+      const dim = this.canvasDimensions.get(canvas);
+      if (dim) dim.dirty = true;
+    }
+  }
+
   initResizeObserver() {
     this.resizeObserver = new ResizeObserver((entries) => {
       let changed = false;
       for (const entry of entries) {
         const canvas = entry.target;
-        const width = Math.max(1, Math.round(entry.contentRect.width || canvas.clientWidth || 1));
-        const height = Math.max(1, Math.round(entry.contentRect.height || canvas.clientHeight || 1));
-        
+        const width = Math.round(entry.contentRect.width || canvas.clientWidth || 0);
+        const height = Math.round(entry.contentRect.height || canvas.clientHeight || 0);
+        if (width <= 2 || height <= 2) continue;
+
         const existing = this.canvasDimensions.get(canvas);
         if (!existing || existing.width !== width || existing.height !== height) {
-          this.canvasDimensions.set(canvas, { width, height, dirty: true });
+          this.canvasDimensions.set(canvas, { width, height, dirty: true, dpr: 0 });
           changed = true;
         }
       }
@@ -205,14 +217,9 @@ class SnakeLabApp {
     });
 
     [this.gameCanvas, this.networkCanvas, this.chartCanvas, this.deathSnapshotCanvas].forEach((canvas) => {
-      if (canvas) {
-        this.resizeObserver.observe(canvas);
-        this.canvasDimensions.set(canvas, {
-          width: canvas.width || 300,
-          height: canvas.height || 150,
-          dirty: true
-        });
-      }
+      if (!canvas) return;
+      this.resizeObserver.observe(canvas);
+      this.syncCanvasDimension(canvas, true);
     });
   }
 
@@ -229,6 +236,10 @@ class SnakeLabApp {
           this.lastNetworkRenderAt = -Infinity;
           this.lastChartRenderAt = -Infinity;
           this.lastSnapshotRenderAt = -Infinity;
+          this.lastNetworkRenderSignature = "";
+          this.lastChartRenderSignature = "";
+          this.lastSnapshotRenderSignature = "";
+          [this.networkCanvas, this.chartCanvas, this.deathSnapshotCanvas].forEach((c) => this.syncCanvasDimension(c));
           this.refreshState({ forceNetwork: this.shouldUseNetworkVisuals(), forceDetails: true });
           this.scheduleRender();
         }
@@ -515,28 +526,41 @@ class SnakeLabApp {
   resizeCanvas(canvas, ctx) {
     if (!canvas || !ctx) return { width: 0, height: 0, resized: false };
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    
+
     let dim = this.canvasDimensions.get(canvas);
-    if (!dim) {
-      dim = { width: canvas.width || 300, height: canvas.height || 150, dirty: true };
-      this.canvasDimensions.set(canvas, dim);
+    if (!dim || dim.width <= 2 || dim.height <= 2) {
+      const cw = Math.round(canvas.clientWidth || 0);
+      const ch = Math.round(canvas.clientHeight || 0);
+      if (cw > 2 && ch > 2) {
+        dim = { width: cw, height: ch, dirty: true, dpr: 0 };
+        this.canvasDimensions.set(canvas, dim);
+      } else if (!dim) {
+        dim = { width: canvas.width || 300, height: canvas.height || 150, dirty: true, dpr: 0 };
+        this.canvasDimensions.set(canvas, dim);
+      }
     }
 
-    const targetWidth = Math.round(dim.width * dpr);
-    const targetHeight = Math.round(dim.height * dpr);
-    const resized = dim.dirty || canvas.width !== targetWidth || canvas.height !== targetHeight;
+    const targetWidth = Math.max(1, Math.round(dim.width * dpr));
+    const targetHeight = Math.max(1, Math.round(dim.height * dpr));
+    const resized = dim.dirty || dim.dpr !== dpr || canvas.width !== targetWidth || canvas.height !== targetHeight;
 
     if (resized) {
       canvas.width = targetWidth;
       canvas.height = targetHeight;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       dim.dirty = false;
+      dim.dpr = dpr;
     }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { width: dim.width, height: dim.height, resized };
   }
 
   bindEvents() {
     window.addEventListener("keydown", (event) => this.handleKeydown(event));
+    window.addEventListener("resize", () => {
+      this.forceNextVisualRefresh();
+      this.scheduleRender();
+    });
+    window.addEventListener("pagehide", () => this.disconnectFrameStream());
     window.addEventListener("beforeunload", () => this.disconnectFrameStream());
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
@@ -982,17 +1006,11 @@ class SnakeLabApp {
   forceNextVisualRefresh() {
     this.lastPanelRenderAt = -Infinity; this.lastSnapshotRenderAt = -Infinity; this.lastChartRenderAt = -Infinity; this.lastNetworkRenderAt = -Infinity;
     this.lastNetworkPayloadAt = 0; this.lastDetailPayloadAt = 0; this.lastRenderedSnapshotKey = ""; this.lastDeathTimelineMarkup = "";
-    this.lastGameRenderSignature = ""; this.lastSettledGameSignature = ""; this.lastNetworkRenderSignature = ""; this.lastChartRenderSignature = ""; this.lastSnapshotRenderSignature = "";
+    this.lastGameRenderSignature = ""; this.lastSettledGameSignature = ""; this.lastNetworkRenderSignature = ""; this.lastChartRenderSignature = ""; this.lastChartRenderedPointsCount = -1; this.lastSnapshotRenderSignature = "";
     this.lastGameRenderTime = 0; this.lastRewardRulesMarkup = ""; this.lastDecisionStatsMarkup = ""; this.lastSmartModelSignature = ""; this.lastWeightListSignature = "";
     this.pendingHeavyTasks = []; this.pendingHeavyTaskNames.clear();
-    this.bgDrawn = false;
-    
-    [this.gameCanvas, this.networkCanvas, this.chartCanvas, this.deathSnapshotCanvas].forEach((canvas) => {
-      if (canvas) {
-        const dim = this.canvasDimensions.get(canvas);
-        if (dim) dim.dirty = true;
-      }
-    });
+
+    [this.gameCanvas, this.networkCanvas, this.chartCanvas, this.deathSnapshotCanvas].forEach((c) => this.syncCanvasDimension(c));
   }
 
   mergeDeferredState(nextState, previousState) {
@@ -1018,7 +1036,39 @@ class SnakeLabApp {
     const previousFrameId = Number(previousState.frame_id ?? -1);
     const nextFrameId = Number(nextState.frame_id ?? previousFrameId);
     const staleFrame = Number.isFinite(previousFrameId) && Number.isFinite(nextFrameId) && nextFrameId < previousFrameId;
-    if (staleFrame) return previousState;
+    if (staleFrame) {
+      // SSE мог опередить /api/state на 1–3 кадра: сохраняем свежий кадр, но забираем history/network/details/weights из /api/state
+      const sameShape = previousState.agent_kind === nextState.agent_kind
+        && previousState.mode === nextState.mode
+        && previousState.game?.size === nextState.game?.size;
+      if (!sameShape) return previousState;
+      const merged = { ...previousState };
+      DEFERRED_STATE_FIELDS.forEach((key) => { if (key in nextState) merged[key] = nextState[key]; });
+      [
+        "smart_model",
+        "available_devices",
+        "available_agent_kinds",
+        "output_labels",
+        "agent_slots",
+        "ppo_map_size",
+        "model_input_size",
+        "device_details",
+        "network_input_adapter_mode",
+      ].forEach((key) => { if (key in nextState) merged[key] = nextState[key]; });
+      if (nextState.weights && Array.isArray(nextState.weights.files)) {
+        merged.weights = nextState.weights;
+      }
+      if (nextState.network) {
+        const nextConnections = nextState.network.connections ?? {};
+        const previousConnections = previousState.network?.connections ?? {};
+        const shouldReuseConnections = NETWORK_CONNECTION_KEYS.every((key) => Array.isArray(nextConnections[key]) && nextConnections[key].length === 0)
+          && NETWORK_CONNECTION_KEYS.some((key) => Array.isArray(previousConnections[key]) && previousConnections[key].length > 0);
+        merged.network = shouldReuseConnections
+          ? { ...nextState.network, connections: previousConnections }
+          : nextState.network;
+      }
+      return merged;
+    }
     const stateShapeChanged = previousState.agent_kind !== nextState.agent_kind || previousState.mode !== nextState.mode || previousState.game?.size !== nextState.game?.size;
     if (stateShapeChanged) { carryDeferredFields(); return nextState; }
     carryDeferredFields();
@@ -1161,8 +1211,10 @@ class SnakeLabApp {
         this.lastNetworkPayloadAt = now;
         this.lastNetworkFrameId = Number(nextState.frame_id ?? this.lastNetworkFrameId);
       }
-      if (shouldFetchDetails) this.lastDetailPayloadAt = now;
-      this.state = this.mergeDeferredState(nextState, previousState);
+      if (shouldFetchDetails && !nextState.backend_busy && ("history" in nextState || "global_signals" in nextState)) {
+        this.lastDetailPayloadAt = now;
+      }
+      this.state = this.mergeDeferredState(nextState, this.state ?? previousState);
       applyRuntimeReasonConfig(this.state);
       this.ingestGameFrame(this.state);
       this.pendingControlSync = true;
@@ -1264,13 +1316,17 @@ class SnakeLabApp {
       this.pendingControlSync = false; 
     }
     
-    if (this.networkPanelVisible) {
-      const snapshot = this.state?.last_death_snapshot;
-      const snapshotKey = snapshot ? `${snapshot.source ?? ""}:${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
-      if (snapshotKey !== this.lastRenderedSnapshotKey || now - this.lastSnapshotRenderAt >= SNAPSHOT_RENDER_MS) { 
-        this.renderLastDeathSnapshot(); 
-        this.lastRenderedSnapshotKey = snapshotKey; 
-        this.lastSnapshotRenderAt = now; 
+    const historyLen = Array.isArray(this.state?.history) ? this.state.history.length : 0;
+    const chartNeedsInitialPaint = !this.lastChartRenderSignature || (this.lastChartRenderedPointsCount < 2 && historyLen >= 2);
+    if (this.networkPanelVisible || chartNeedsInitialPaint) {
+      if (this.networkPanelVisible) {
+        const snapshot = this.state?.last_death_snapshot;
+        const snapshotKey = snapshot ? `${snapshot.source ?? ""}:${snapshot.step_count ?? "-"}:${snapshot.score ?? "-"}:${snapshot.reason ?? "-"}` : "";
+        if (snapshotKey !== this.lastRenderedSnapshotKey || now - this.lastSnapshotRenderAt >= SNAPSHOT_RENDER_MS) { 
+          this.renderLastDeathSnapshot(); 
+          this.lastRenderedSnapshotKey = snapshotKey; 
+          this.lastSnapshotRenderAt = now; 
+        }
       }
       
       if (this.showNetwork) {
@@ -1284,7 +1340,7 @@ class SnakeLabApp {
         const shouldRenderNetwork = now - this.lastNetworkRenderAt >= networkInterval;
 
         const chartInterval = isRunning ? preset.chartMs : CHART_RENDER_MS;
-        const shouldRenderChart = now - this.lastChartRenderAt >= chartInterval;
+        const shouldRenderChart = chartNeedsInitialPaint || (now - this.lastChartRenderAt >= chartInterval);
 
         if (shouldRenderNetworkVisuals && shouldRenderNetwork) {
           this.lastNetworkRenderAt = now;
@@ -1292,7 +1348,11 @@ class SnakeLabApp {
         }
         if (shouldRenderChart) {
           this.lastChartRenderAt = now;
-          this.queueHeavyRender("chart", () => { if (this.showNetwork && this.networkPanelVisible) this.renderChart(); });
+          this.queueHeavyRender("chart", () => {
+            const curHistLen = Array.isArray(this.state?.history) ? this.state.history.length : 0;
+            const needsInitial = !this.lastChartRenderSignature || (this.lastChartRenderedPointsCount < 2 && curHistLen >= 2);
+            if (this.showNetwork && (this.networkPanelVisible || needsInitial)) this.renderChart();
+          });
         }
       }
     }
@@ -2404,9 +2464,13 @@ class SnakeLabApp {
     }
     const st = this.state.stats;
     const updates = Math.max(0, Number(st.updates ?? 0));
+    const trainingStage = String(st.training_stage || "ppo");
+    const isSacStage = trainingStage === "sac";
+    const isSacPolish = isSacStage && Boolean(st.sac_polish_mode);
     const polishMode = Boolean(st.polish_mode);
+    const polishNo2a = Boolean(st.polish_no2a);
     const polishUpd = Math.max(0, Number(st.polish_updates ?? 0));
-    const startUpd = Math.max(1, Number(st.polish_start_updates || 7324));
+    const startUpd = Math.max(1, Number(st.polish_start_updates || (isSacStage ? 5000 : 7324)));
     const durUpd = Math.max(1, Number(st.polish_duration_updates || 1200));
     const minFill = Number(st.polish_min_fill || 0.85);
     const readinessFill = Math.max(0, Math.min(1, Number(st.polish_readiness_fill ?? st.global_best_fill ?? st.best_fill_ratio ?? 0)));
@@ -2419,20 +2483,21 @@ class SnakeLabApp {
 
     if (polishMode) {
       if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = "100%";
+      const polTag = polishNo2a ? "PPO-Polish no2a" : "Polish";
       if (polishUpd >= durUpd) {
         const extra = polishUpd - durUpd;
         this.ppoPhaseBar.classList.add("is-done");
         this.setText(this.ppoPhaseBadge, "Polish ✓");
         if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "100%";
         this.setText(this.ppoPhaseMeta, extra > 0 ? `+${extra}` : "готов");
-        this.ppoPhaseBar.title = `Polish пройден, дошлифовка · LR ${lrStr}`;
+        this.ppoPhaseBar.title = `${polTag} пройден, дошлифовка · LR ${lrStr}`;
       } else {
         const pct = Math.max(0, Math.min(100, Math.round((polishUpd / durUpd) * 100)));
         this.ppoPhaseBar.classList.add("is-polish");
         this.setText(this.ppoPhaseBadge, "Polish");
         if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = `${pct}%`;
         this.setText(this.ppoPhaseMeta, `${polishUpd}/${durUpd}`);
-        this.ppoPhaseBar.title = `Фаза 2/2 (Polish): ${polishUpd}/${durUpd} upd · LR ${lrStr}`;
+        this.ppoPhaseBar.title = `Фаза 2/2 (${polTag}): ${polishUpd}/${durUpd} upd · LR ${lrStr}`;
       }
     } else if (updates >= startUpd && readinessFill < minFill) {
       const fillPct = Math.round(readinessFill * 100);
@@ -2440,28 +2505,30 @@ class SnakeLabApp {
       const basePct = Math.min(100, Math.round((readinessFill / Math.max(0.01, minFill)) * 100));
       const boardTag = waitingBoard > 0 ? `${waitingBoard}×${waitingBoard} ` : "fill ";
       this.ppoPhaseBar.classList.add("is-waiting");
-      this.setText(this.ppoPhaseBadge, "База");
+      this.setText(this.ppoPhaseBadge, isSacStage ? "SAC-P" : "База");
       if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = `${basePct}%`;
       if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "0%";
       this.setText(this.ppoPhaseMeta, `${boardTag}${fillPct}/${targetPct}%`);
-      this.ppoPhaseBar.title = `Фаза 1/2: ждёт ${boardTag}≥${targetPct}% (сейчас ${fillPct}%) · LR ${lrStr}`;
+      this.ppoPhaseBar.title = `Фаза 1/2 (${isSacStage ? "SAC-v3" : "База"}): ждёт ${boardTag}≥${targetPct}% (сейчас ${fillPct}%) · LR ${lrStr}`;
     } else {
       const pct = Math.max(0, Math.min(100, Math.round((updates / startUpd) * 100)));
       this.ppoPhaseBar.classList.add("is-base");
-      this.setText(this.ppoPhaseBadge, "База");
+      const badge = isSacPolish ? "SAC-P" : (isSacStage ? "SAC" : "База");
+      const phaseTitle = isSacPolish ? "SAC-Polish" : (isSacStage ? "SAC-v3" : "База");
+      this.setText(this.ppoPhaseBadge, badge);
       if (this.ppoPhaseBaseFill) this.ppoPhaseBaseFill.style.width = `${pct}%`;
       if (this.ppoPhasePolishFill) this.ppoPhasePolishFill.style.width = "0%";
       this.setText(this.ppoPhaseMeta, `${updates}/${startUpd}`);
-      this.ppoPhaseBar.title = `Фаза 1/2 (База): до Polish ${Math.max(0, startUpd - updates)} upd · LR ${lrStr}`;
+      this.ppoPhaseBar.title = `Фаза 1/2 (${phaseTitle}): до PPO-Polish ${Math.max(0, startUpd - updates)} upd · LR ${lrStr}`;
     }
   }
 
-  // Оптимизированный 60 FPS рендеринг игры с субклеточной интерполяцией и кэшем фона
+  // Оптимизированный 60 FPS рендеринг игры с субклеточной интерполяцией
   renderGame(now = performance.now()) {
     if (!this.gameCtx || !this.gameCanvas || !this.state?.game) return;
     const ctx = this.gameCtx;
     const game = this.currGameSnapshot ?? this.state.game;
-    const size = game.size;
+    const size = Number(game.size ?? 0) || 10;
 
     const dim = this.canvasDimensions.get(this.gameCanvas) || { width: this.gameCanvas.width, height: this.gameCanvas.height };
     const preset = this.getCurrentSpeedPreset();
@@ -2471,29 +2538,15 @@ class SnakeLabApp {
     const animMs = interpMode === "snappy" ? Math.min(130, stepMs) : stepMs;
     const t = canInterp ? clamp((now - this.gameTransitionStart) / animMs, 0, 1) : 1;
 
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
     const frameId = this.state.frame_id ?? `${game.score}:${game.step_count}:${game.direction}`;
-    const settledSignature = [dim.width, dim.height, size, frameId, game.step_count, game.score, this.state.training ? 1 : 0].join("|");
-    if (!dim.dirty && t >= 0.999 && settledSignature === this.lastSettledGameSignature) return;
+    const settledSignature = [dim.width, dim.height, dpr, size, frameId, game.step_count, game.score, this.state.training ? 1 : 0].join("|");
+    if (!dim.dirty && dim.dpr === dpr && t >= 0.999 && settledSignature === this.lastSettledGameSignature) return;
 
-    const { width, height, resized } = this.resizeCanvas(this.gameCanvas, ctx);
+    const { width, height } = this.resizeCanvas(this.gameCanvas, ctx);
+    if (width <= 2 || height <= 2) return;
 
-    if (resized || !this.bgDrawn || this.lastGameBoardSize !== size) {
-      this.gameBgCanvas.width = this.gameCanvas.width;
-      this.gameBgCanvas.height = this.gameCanvas.height;
-      const dpr = Math.max(1, window.devicePixelRatio || 1);
-      this.gameBgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      this.boardLayout = SnakeRenderers.drawStaticBackground(this.gameBgCtx, width, height, size);
-      this.lastGameBoardSize = size;
-      this.bgDrawn = true;
-    }
-
-    ctx.clearRect(0, 0, width, height);
-
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(this.gameBgCanvas, 0, 0);
-    ctx.restore();
+    this.boardLayout = SnakeRenderers.drawStaticBackground(ctx, width, height, size);
 
     const rawSnake = game.snake ?? [];
     const { snake, interpolated } = canInterp
@@ -2528,7 +2581,10 @@ class SnakeLabApp {
   renderNetworkGraph() {
     if (!this.networkCtx || !this.networkCanvas || !this.state) return;
 
-    const dim = this.canvasDimensions.get(this.networkCanvas) || { width: this.networkCanvas.width, height: this.networkCanvas.height };
+    const ctx = this.networkCtx;
+    const { width, height, resized } = this.resizeCanvas(this.networkCanvas, ctx);
+    if (width <= 2 || height <= 2) return;
+
     const frameId = this.state.frame_id ?? "";
     const netSig = this.state.network
       ? `${this.state.network.global_signals?.labels?.length ?? 0}:${this.state.network.hidden1?.length ?? 0}:${this.state.network.hidden2?.length ?? 0}:${this.state.network.ego_map ? 1 : 0}`
@@ -2536,13 +2592,11 @@ class SnakeLabApp {
     const hoverSig = this.networkHoverState
       ? `${this.networkHoverState.layer}:${this.networkHoverState.index}:${Math.round(this.networkHoverState.anchorX)},${Math.round(this.networkHoverState.anchorY)}`
       : "";
-    const renderSignature = [dim.width, dim.height, frameId, netSig, hoverSig].join("|");
+    const renderSignature = [width, height, frameId, netSig, hoverSig].join("|");
 
-    if (!dim.dirty && renderSignature === this.lastNetworkRenderSignature) return;
+    if (!resized && renderSignature === this.lastNetworkRenderSignature) return;
     this.lastNetworkRenderSignature = renderSignature;
 
-    const ctx = this.networkCtx;
-    const { width, height } = this.resizeCanvas(this.networkCanvas, ctx);
     const labels = this.outputLabels();
     SnakeRenderers.drawNetworkGraph(
       ctx,
@@ -2559,18 +2613,20 @@ class SnakeLabApp {
   renderChart() {
     if (!this.chartCtx || !this.chartCanvas || !this.state) return;
 
-    const dim = this.canvasDimensions.get(this.chartCanvas) || { width: this.chartCanvas.width, height: this.chartCanvas.height };
+    const ctx = this.chartCtx;
+    const { width, height, resized } = this.resizeCanvas(this.chartCanvas, ctx);
+    if (width <= 2 || height <= 2) return;
+
     const points = this.state.history ?? [];
     const isSmart = this.state.mode === "smart";
     const usesLossMetric = !isSmart;
     const lastEpisode = points.length ? points[points.length - 1].episode ?? "" : "";
-    const renderSignature = [dim.width, dim.height, points.length, lastEpisode, isSmart, usesLossMetric].join("|");
+    const renderSignature = [width, height, points.length, lastEpisode, isSmart, usesLossMetric].join("|");
 
-    if (!dim.dirty && renderSignature === this.lastChartRenderSignature) return;
+    if (!resized && renderSignature === this.lastChartRenderSignature) return;
     this.lastChartRenderSignature = renderSignature;
+    this.lastChartRenderedPointsCount = points.length;
 
-    const ctx = this.chartCtx;
-    const { width, height } = this.resizeCanvas(this.chartCanvas, ctx);
     SnakeRenderers.drawTrainingChart(ctx, width, height, points, isSmart, usesLossMetric);
   }
 }

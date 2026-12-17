@@ -678,7 +678,7 @@ class SnakeWebBackend:
 
     def _create_native_agent(self, agent_kind: str) -> DQNAgent | PPOAgent:
         if agent_kind == "ppo":
-            return PPOAgent(device=self.device)
+            return PPOAgent(device=self.device, use_sac_base=True)
         return DQNAgent(device=self.device)
 
     def _store_active_agent_slot(self, *, loaded_checkpoint: bool = False) -> None:
@@ -1070,7 +1070,8 @@ class SnakeWebBackend:
         skipped_split_apple_for_tcr = False
         is_split_after_chosen = False
         tcr_idx = self.agent._tcr_idx
-        if bool(self.agent.polish_mode) and tcr_idx is not None and state.size > max(tcr_idx):
+        c3_active = bool(self.agent.c3_active)
+        if c3_active and tcr_idx is not None and state.size > max(tcr_idx):
             tcr_3 = (float(state[tcr_idx[0]]), float(state[tcr_idx[1]]), float(state[tcr_idx[2]]))
             ate_split_with_better_alt, skipped_split_apple_for_tcr, is_split_after_chosen = (
                 detect_endgame_split_apple_fork(
@@ -1104,7 +1105,8 @@ class SnakeWebBackend:
             done=done,
             voluntary_tb=voluntary_tb,
             tb_conflict_partition=tb_conflict_partition,
-            use_2a_v1_shaping=bool(self.agent.polish_mode),
+            use_2a_v1_shaping=bool(self.agent.use_2a_v1_shaping),
+            use_c3_shaping=c3_active,
             ate_split_with_better_alt=ate_split_with_better_alt,
             skipped_split_apple_for_tcr=skipped_split_apple_for_tcr,
             is_split_after_chosen=is_split_after_chosen,
@@ -1623,18 +1625,22 @@ class SnakeWebBackend:
         record_decision_stat(self.decision_stats, section, key)
 
     def _reward_rules_payload(self) -> dict[str, Any]:
-        is_ppo = self.agent_kind == "ppo"
-        polish_active = bool(getattr(self.agent, "polish_mode", False)) if is_ppo else False
-        early_c3_start = int(getattr(self.agent, "early_c3_start_updates", 2000)) if is_ppo else -1
-        c3_active = bool(
-            polish_active
-            or (is_ppo and early_c3_start >= 0 and int(getattr(self.agent, "total_updates", 0)) >= early_c3_start)
-        )
+        is_ppo = self.agent_kind == "ppo" and isinstance(self.agent, PPOAgent)
+        polish_active = bool(self.agent.polish_mode) if is_ppo else False
+        c3_active = bool(self.agent.c3_active) if is_ppo else False
+        training_stage = str(self.agent.training_stage) if is_ppo else "ppo"
+        sac_polish = bool(self.agent.sac_polish_active) if is_ppo else False
+        polish_no2a = bool(self.agent.polish_no2a) if is_ppo else False
+        early_c3_start = int(self.agent.early_c3_start_updates) if is_ppo else 2000
         return build_reward_rules_payload(
             agent_kind=self.agent_kind,
             mode=self.mode,
             polish_mode=polish_active,
             c3_active=c3_active,
+            training_stage=training_stage,
+            sac_polish_mode=sac_polish,
+            polish_no2a=polish_no2a,
+            early_c3_start=early_c3_start,
         )
 
     def _active_context_payload(self) -> dict[str, object]:
@@ -3049,6 +3055,9 @@ class SnakeWebBackend:
             "global_best_fill": float(self.agent._global_best_fill()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
             "polish_readiness_fill": float(self.agent.polish_readiness_fill()) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0.0,
             "polish_waiting_board": int(self.agent.polish_readiness_status()[1] or 0) if (is_ppo and isinstance(self.agent, PPOAgent)) else 0,
+            "training_stage": str(getattr(self.agent, "training_stage", "ppo")) if is_ppo else "dqn",
+            "sac_polish_mode": bool(getattr(self.agent, "sac_polish_active", False)) if is_ppo else False,
+            "polish_no2a": bool(getattr(self.agent, "polish_no2a", False)) if is_ppo else False,
             "polish_mode": bool(getattr(self.agent, "polish_mode", False)) if is_ppo else False,
             "polish_updates": int(getattr(self.agent, "polish_updates", 0)) if is_ppo else 0,
             "polish_start_updates": int(getattr(self.agent, "polish_start_updates", 0)) if is_ppo else 0,

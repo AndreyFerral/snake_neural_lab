@@ -39,17 +39,15 @@ const SnakeRenderers = {
     const cell = boardSize / cells;
     ctx.strokeStyle = "rgba(255,255,255,0.05)";
     ctx.lineWidth = 1;
+    ctx.beginPath();
     for (let i = 1; i < cells; i += 1) {
       const offset = Math.round(i * cell) + 0.5;
-      ctx.beginPath();
       ctx.moveTo(boardX + offset, boardY);
       ctx.lineTo(boardX + offset, boardY + boardSize);
-      ctx.stroke();
-      ctx.beginPath();
       ctx.moveTo(boardX, boardY + offset);
       ctx.lineTo(boardX + boardSize, boardY + offset);
-      ctx.stroke();
     }
+    ctx.stroke();
     return cell;
   },
 

@@ -68,6 +68,17 @@ from .bfs_numba import (
     numba_get_num_threads,
 )
 from .env import SnakeEnv, relative_to_absolute
+from .sac import (
+    SACPhaseController,
+    SAC_BASE_UPDATES,
+    SAC_EARLY_C3_START_UPDATES,
+    SAC_HANDOFF_CRITIC_WARMUP,
+    SAC_LR_MIN,
+    SAC_LR_START,
+    SAC_POLISH_MINE_INTERVAL,
+    SAC_POLISH_START_UPDATES,
+    SAC_SEQ_LEN,
+)
 
 PPO_NUM_ENVS = 32
 PPO_ROLLOUT_STEPS = 64
@@ -420,12 +431,16 @@ class PPOAgent:
         epochs: int = PPO_EPOCHS,
         minibatch_size: int = PPO_MINIBATCH_SIZE,
         schedule_updates: float = PPO_SCHEDULE_UPDATES,
-        polish_start_updates: int = PPO_POLISH_START_UPDATES,
+        polish_start_updates: int | None = None,
         polish_min_fill: float = PPO_POLISH_MIN_FILL,
-        early_c3_start_updates: int = PPO_EARLY_C3_START_UPDATES,
+        early_c3_start_updates: int | None = None,
         polish_logit_cap_coef: float = PPO_POLISH_LOGIT_CAP_COEF,
         polish_logit_cap_half: float = PPO_POLISH_LOGIT_HALF_CAP,
         use_symlog_critic: bool = PPO_USE_SYMLOG_CRITIC,
+        use_sac_base: bool = False,
+        polish_no2a: bool | None = None,
+        sac_buf_capacity: int | None = None,
+        sac_utd: int | None = None,
     ) -> None:
         self.device = _normalize_torch_device(device)
         if self.device.type == "cpu" and hasattr(torch, "set_flush_denormal"):
@@ -499,12 +514,28 @@ class PPOAgent:
         self.epochs = int(epochs)
         self.minibatch_size = int(minibatch_size)
         self.schedule_updates = float(schedule_updates)
-        self.polish_start_updates = int(polish_start_updates)
+        self.use_sac_base = bool(use_sac_base)
+        self.training_stage: str = "sac" if self.use_sac_base else "ppo"
+        self.polish_no2a: bool = bool(self.use_sac_base if polish_no2a is None else polish_no2a)
+        resolved_polish_start = (
+            (SAC_BASE_UPDATES if self.use_sac_base else PPO_POLISH_START_UPDATES)
+            if polish_start_updates is None
+            else int(polish_start_updates)
+        )
+        resolved_early_c3 = (
+            (SAC_EARLY_C3_START_UPDATES if self.use_sac_base else PPO_EARLY_C3_START_UPDATES)
+            if early_c3_start_updates is None
+            else int(early_c3_start_updates)
+        )
+        self.polish_start_updates = int(resolved_polish_start)
         self.polish_min_fill = float(polish_min_fill)
-        self.early_c3_start_updates = int(early_c3_start_updates)
+        self.early_c3_start_updates = int(resolved_early_c3)
         self.polish_logit_cap_coef = float(polish_logit_cap_coef)
         self.polish_logit_cap_half = float(polish_logit_cap_half)
         self.use_symlog_critic = bool(use_symlog_critic)
+        self._sac_buf_capacity = None if sac_buf_capacity is None else int(sac_buf_capacity)
+        self._sac_utd = None if sac_utd is None else int(sac_utd)
+        self._sac_ctrl: SACPhaseController | None = None
 
         net_kwargs = {
             "sig_dim": self.global_signal_count,
@@ -690,7 +721,132 @@ class PPOAgent:
             return np.full(x.shape, 1.0 / max(1, x.size), dtype=np.float32)
         return (ex / total).astype(np.float32)
 
+    @property
+    def sac_active(self) -> bool:
+        return self.training_stage == "sac"
+
+    @property
+    def sac_polish_active(self) -> bool:
+        return self.training_stage == "sac" and int(self.total_updates) >= int(SAC_POLISH_START_UPDATES)
+
+    @property
+    def c3_active(self) -> bool:
+        return bool(
+            self.polish_mode
+            or self.sac_polish_active
+            or (self.early_c3_start_updates >= 0 and int(self.total_updates) >= self.early_c3_start_updates)
+        )
+
+    @property
+    def use_2a_v1_shaping(self) -> bool:
+        return bool((self.polish_mode and not self.polish_no2a) or self.sac_polish_active)
+
+    def _ensure_sac_controller(self) -> SACPhaseController:
+        if self._sac_ctrl is None:
+            kwargs: dict[str, Any] = {
+                "device": self.device,
+                "danger_idx": self._danger_idx,
+                "tail_blocked_idx": self._tail_blocked_idx,
+                "endgame_idx": self._endgame_idx,
+                "gamma": self.gamma,
+                "max_grad_norm": PPO_MAX_GRAD_NORM,
+                "base_updates": max(1, int(self.polish_start_updates)),
+            }
+            if self._sac_buf_capacity is not None:
+                kwargs["buf_capacity"] = self._sac_buf_capacity
+            if self._sac_utd is not None:
+                kwargs["utd"] = self._sac_utd
+            self._sac_ctrl = SACPhaseController(self.online_net, **kwargs)
+        return self._sac_ctrl
+
+    def sac_chunk_completing(self) -> bool:
+        if self._sac_ctrl is None:
+            return False
+        return (self._sac_ctrl._win_ptr + 1) >= self._sac_ctrl.seq_len
+
+    def record_sac_step(
+        self,
+        states: np.ndarray,
+        maps_nhwc: np.ndarray,
+        actions: np.ndarray,
+        rewards: np.ndarray,
+        dones: np.ndarray,
+        prev_dones: np.ndarray,
+        h_in: torch.Tensor,
+        eg_or_death_flags: np.ndarray,
+        *,
+        next_states: np.ndarray | None = None,
+        next_maps_nhwc: np.ndarray | None = None,
+        next_prev_dones: np.ndarray | None = None,
+    ) -> bool:
+        ctrl = self._ensure_sac_controller()
+        scaled_rew = (rewards.astype(np.float32, copy=False) * float(PPO_REWARD_SCALE)).astype(np.float32, copy=False)
+        return ctrl.record_step(
+            states,
+            maps_nhwc,
+            actions,
+            scaled_rew,
+            dones,
+            prev_dones,
+            h_in,
+            eg_or_death_flags,
+            next_states=next_states,
+            next_maps_nhwc=next_maps_nhwc,
+            next_prev_dones=next_prev_dones,
+        )
+
+    def transition_sac_to_ppo_polish(self) -> None:
+        """Плавный переход Фаза 1 (SAC-v3) -> Фаза 2 (PPO-Polish no2a) с прогревом Symlog-критика."""
+        if self.ema_active and self.ema_policy_state is not None:
+            load_matching_state(self.online_net, self.ema_policy_state)
+            self.online_net.to(self.device)
+        self.ema_policy_state = {
+            k: v.detach().to(device=self.device, dtype=torch.float32).clone()
+            for k, v in self.online_net.state_dict().items()
+        }
+        self.ema_updates = max(int(self.ema_updates), 200)
+        self._sac_ctrl = None
+        self.training_stage = "ppo"
+        self.polish_mode = True
+        self.polish_no2a = True
+        self.polish_updates = 0
+        self._optimizer = None
+        self._pending_optimizer_state = None
+        self._critic_warmup_updates = int(SAC_HANDOFF_CRITIC_WARMUP)
+        self._policy_restore_gen += 1
+        self.clear_rollout()
+        self.sync_inference_net()
+
+    def optimize_sac_cycle(self) -> float:
+        ctrl = self._ensure_sac_controller()
+        tot_loss, pi_loss, q_loss, ent = ctrl.optimize_cycle(
+            int(self.total_updates) + 1,
+            valid_mask_fn=valid_action_mask_from_signals,
+            lcap_fn=compute_endgame_tb0_logit_cap_loss,
+        )
+        self.total_updates += 1
+        self.last_loss = float(tot_loss)
+        self.last_policy_loss = float(pi_loss)
+        self.last_value_loss = float(q_loss)
+        self.last_entropy = float(ent)
+        self.last_approx_kl = 0.0
+        self._update_ema_policy()
+        self.sync_inference_net()
+        if (
+            self.polish_start_updates > 0
+            and int(self.total_updates) >= int(self.polish_start_updates)
+            and self.polish_readiness_fill() >= self.polish_min_fill
+        ):
+            self.transition_sac_to_ppo_polish()
+        return self.last_loss
+
     def _current_lr(self) -> float:
+        if self.sac_active:
+            if self._sac_ctrl is not None:
+                return self._sac_ctrl.current_lr(self.total_updates)
+            prog = min(1.0, max(0.0, float(self.total_updates) / float(max(1, self.polish_start_updates))))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
+            return float(SAC_LR_MIN + (SAC_LR_START - SAC_LR_MIN) * cosine)
         if self.polish_mode:
             prog = min(1.0, max(0.0, float(self.polish_updates) / max(1.0, float(PPO_POLISH_DURATION_UPDATES))))
             cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
@@ -759,6 +915,13 @@ class PPOAgent:
             self._post_restore_cooldown = 0
             self.polish_mode = False
             self.polish_updates = 0
+            self.training_stage = "sac" if self.use_sac_base else "ppo"
+            self.polish_no2a = bool(self.use_sac_base)
+            self.polish_start_updates = int(SAC_BASE_UPDATES if self.use_sac_base else PPO_POLISH_START_UPDATES)
+            self.early_c3_start_updates = int(
+                SAC_EARLY_C3_START_UPDATES if self.use_sac_base else PPO_EARLY_C3_START_UPDATES
+            )
+            self._sac_ctrl = None
             self.ema_policy_state = None
             self.ema_updates = 0
             self.sync_inference_net()
@@ -1362,6 +1525,8 @@ class PPOAgent:
 
     def clear_rollout(self) -> None:
         self._rb_ptr = 0
+        if self._sac_ctrl is not None:
+            self._sac_ctrl.clear_window()
 
     def store_rollout_step(
         self,
@@ -1670,6 +1835,8 @@ class PPOAgent:
             self.ema_updates = 0
         self._post_restore_cooldown = 40
         self.sync_inference_net()
+        if self._sac_ctrl is not None:
+            self._sac_ctrl.sync_target_from_online()
         self.optimizer = torch.optim.AdamW(self.online_net.parameters(), lr=self._current_lr(), eps=1e-5)
         self.clear_rollout()
         self.reset_live_state()
@@ -1698,6 +1865,8 @@ class PPOAgent:
             self.inference_net = self.inference_net.to(self.device)
         if self._optimizer is not None:
             move_optimizer_state(self._optimizer, self.device)
+        if self._sac_ctrl is not None:
+            self._sac_ctrl.move_to_device(self.device)
 
     @torch.inference_mode()
     def snapshot(
@@ -1759,8 +1928,11 @@ class PPOAgent:
             "policy_net": policy_cpu,
             "optimizer": opt_state,
             "total_updates": int(self.total_updates),
+            "training_stage": str(self.training_stage),
             "polish_mode": bool(self.polish_mode),
+            "polish_no2a": bool(self.polish_no2a),
             "polish_updates": int(self.polish_updates),
+            "polish_start_updates": int(self.polish_start_updates),
             "value_transform": "symlog" if self.use_symlog_critic else "linear",
             "last_loss": float(self.last_loss),
             "last_policy_loss": float(self.last_policy_loss),
@@ -1785,6 +1957,8 @@ class PPOAgent:
                 k: v.detach().to(device="cpu", dtype=torch.float32)
                 for k, v in self.best_policy_state.items()
             }
+        if self.sac_active and self._sac_ctrl is not None:
+            payload["sac_state"] = self._sac_ctrl.export_state()
         return payload
 
     def import_checkpoint(self, payload: dict[str, object]) -> None:
@@ -1808,6 +1982,30 @@ class PPOAgent:
             self._pending_optimizer_state = None
         self.total_updates = int(payload.get("total_updates", 0) or 0)
         self.polish_updates = int(payload.get("polish_updates", 0) or 0)
+        ckpt_stage = str(payload.get("training_stage", "") or "").strip().lower()
+        if ckpt_stage in ("sac", "ppo"):
+            self.training_stage = ckpt_stage
+        else:
+            self.training_stage = "ppo"
+        if "polish_no2a" in payload:
+            self.polish_no2a = bool(payload.get("polish_no2a", False))
+        else:
+            self.polish_no2a = bool(self.training_stage == "sac")
+        if "polish_start_updates" in payload:
+            try:
+                self.polish_start_updates = int(payload.get("polish_start_updates", self.polish_start_updates))
+            except (TypeError, ValueError):
+                pass
+        else:
+            self.polish_start_updates = int(SAC_BASE_UPDATES if self.training_stage == "sac" else PPO_POLISH_START_UPDATES)
+        self.early_c3_start_updates = int(
+            SAC_EARLY_C3_START_UPDATES if self.training_stage == "sac" else PPO_EARLY_C3_START_UPDATES
+        )
+        self._sac_ctrl = None
+        if self.training_stage == "sac":
+            ctrl = self._ensure_sac_controller()
+            sac_state = payload.get("sac_state")
+            ctrl.import_state(sac_state if isinstance(sac_state, dict) else None)
         self.last_loss = float(payload.get("last_loss", 0.0) or 0.0)
         self.last_policy_loss = float(payload.get("last_policy_loss", 0.0) or 0.0)
         self.last_value_loss = float(payload.get("last_value_loss", 0.0) or 0.0)
@@ -2067,7 +2265,11 @@ class ParallelPPORunner:
         self._polish_mining_initialized = False
         self._next_polish_mine_upd = 0
         self._polish_sweep_idx = 0
+        self._sac_polish_initialized = False
+        self._next_sac_mine_upd = 0
+        self._sac_sweep_idx = 0
         self._seen_restore_gen = -1
+        self._step_eg_or_death = np.zeros(self.num_envs, dtype=np.float32)
 
         self._batch_states: np.ndarray | None = None
         self._batch_risk_states: np.ndarray | None = None
@@ -2156,6 +2358,7 @@ class ParallelPPORunner:
         self.prev_dones.fill(1.0)
         self.h_states.zero_()
         self._polish_mining_initialized = False
+        self._sac_polish_initialized = False
         self._seen_restore_gen = -1
 
         self.failure_buffers_by_board = {
@@ -2653,8 +2856,33 @@ class ParallelPPORunner:
         np.copyto(self._batch_maps_nhwc, self._batch_maps.transpose(0, 2, 3, 1))
         return self._batch_states, self._batch_maps_nhwc
 
+    def _run_sac_polish_mining(self, agent: PPOAgent, *, should_abort: Callable[[], bool] | None = None) -> bool:
+        boards_present = set(self.slot_boards)
+        targets = [b for b in (10, 15) if b in boards_present]
+        if not targets:
+            targets = [int(self.board_size)]
+        for bs in targets:
+            if should_abort is not None and should_abort():
+                return False
+            eps = 64 if bs == 10 else 24
+            b_envs = 32 if bs == 10 else 24
+            res = mine_greedy_failures_ponr(
+                agent,
+                self,
+                board_size=bs,
+                episodes=eps,
+                batch_envs=b_envs,
+                mine_seed=150000 + self._sac_sweep_idx * 97 + bs,
+                should_abort=should_abort,
+            )
+            if res.get("aborted") or (should_abort is not None and should_abort()):
+                return False
+        self._sac_sweep_idx += 1
+        return True
+
     def _run_polish_mining(self, agent: PPOAgent, *, should_abort: Callable[[], bool] | None = None) -> bool:
         boards_present = set(self.slot_boards)
+        no2a_mode = bool(getattr(agent, "polish_no2a", False))
         if 10 in boards_present:
             if should_abort is not None and should_abort():
                 return False
@@ -2669,7 +2897,22 @@ class ParallelPPORunner:
             )
             if res10.get("aborted") or (should_abort is not None and should_abort()):
                 return False
-        if 15 in boards_present:
+        elif no2a_mode:
+            if should_abort is not None and should_abort():
+                return False
+            bs_only = int(self.board_size)
+            res_b = mine_greedy_failures_ponr(
+                agent,
+                self,
+                board_size=bs_only,
+                episodes=64 if bs_only <= 15 else 24,
+                batch_envs=32 if bs_only <= 15 else 16,
+                mine_seed=200000 + self._polish_sweep_idx * 97 + bs_only,
+                should_abort=should_abort,
+            )
+            if res_b.get("aborted") or (should_abort is not None and should_abort()):
+                return False
+        if (not no2a_mode) and (15 in boards_present):
             if should_abort is not None and should_abort():
                 return False
             res15 = mine_greedy_failures_ponr(
@@ -2694,12 +2937,42 @@ class ParallelPPORunner:
             self.prev_dones.fill(1.0)
         self._seen_restore_gen = cur_restore_gen
 
-        if agent.polish_mode and not self._polish_mining_initialized:
+        if agent.sac_active:
+            if agent.sac_polish_active and not self._sac_polish_initialized:
+                if self._sac_sweep_idx == 0 and int(agent.total_updates) > int(SAC_POLISH_START_UPDATES):
+                    self._sac_sweep_idx = (int(agent.total_updates) - int(SAC_POLISH_START_UPDATES)) // max(
+                        1, int(SAC_POLISH_MINE_INTERVAL)
+                    )
+                suppress = {bs for bs in (10, 15) if bs in self.failure_buffers_by_board}
+                if not suppress and self.board_size in self.failure_buffers_by_board:
+                    suppress = {int(self.board_size)}
+                if suppress:
+                    self.suppress_stochastic_boards = suppress
+                    for bs in suppress:
+                        self.failure_buffers_by_board[bs].clear()
+                        if bs in self.endgame_buffers_by_board:
+                            self.endgame_buffers_by_board[bs].clear()
+                    if not self._run_sac_polish_mining(agent, should_abort=should_abort):
+                        return []
+                    for idx in range(self.num_envs):
+                        if self._is_replay_slot(idx):
+                            self._reset_env_slot(idx)
+                self._sac_polish_initialized = True
+                self._next_sac_mine_upd = int(agent.total_updates) + int(SAC_POLISH_MINE_INTERVAL)
+        elif agent.polish_mode and not self._polish_mining_initialized:
             if self._polish_sweep_idx == 0 and int(getattr(agent, "polish_updates", 0)) > 0:
                 self._polish_sweep_idx = int(agent.polish_updates) // max(1, int(PPO_POLISH_MINE_INTERVAL))
-            suppress = {bs for bs in (10, 15) if bs in self.failure_buffers_by_board}
+            no2a_mode = bool(getattr(agent, "polish_no2a", False))
+            if no2a_mode:
+                suppress = (
+                    {10}
+                    if 10 in self.failure_buffers_by_board
+                    else ({int(self.board_size)} if self.board_size in self.failure_buffers_by_board else set())
+                )
+            else:
+                suppress = {bs for bs in (10, 15) if bs in self.failure_buffers_by_board}
+            self.suppress_stochastic_boards = set(suppress)
             if suppress:
-                self.suppress_stochastic_boards = suppress
                 for bs in suppress:
                     self.failure_buffers_by_board[bs].clear()
                     if bs in self.endgame_buffers_by_board:
@@ -2707,7 +2980,7 @@ class ParallelPPORunner:
                 if not self._run_polish_mining(agent, should_abort=should_abort):
                     return []
                 for idx in range(self.num_envs):
-                    if self._is_replay_slot(idx):
+                    if self._is_replay_slot(idx) and self.slot_boards[idx] in suppress:
                         self._reset_env_slot(idx)
             self._polish_mining_initialized = True
             self._next_polish_mine_upd = int(agent.total_updates) + PPO_POLISH_MINE_INTERVAL
@@ -2720,7 +2993,7 @@ class ParallelPPORunner:
         risk_states = self._batch_risk_states
         assert risk_states is not None
         chunk_mod = max(1, int(getattr(agent, "chunk_len", 1)))
-        need_h_in = (int(getattr(agent, "_rb_ptr", 0)) % chunk_mod) == 0
+        need_h_in = agent.sac_active or ((int(getattr(agent, "_rb_ptr", 0)) % chunk_mod) == 0)
         h_in_snap = self.h_states.clone() if need_h_in else None
         prev_dones_step = self.prev_dones.copy()
 
@@ -2737,13 +3010,14 @@ class ParallelPPORunner:
 
         step_rewards = self._step_rewards
         step_dones = self._step_dones
+        step_eg_or_death = self._step_eg_or_death
         step_rewards.fill(0.0)
         step_dones.fill(0.0)
+        step_eg_or_death.fill(0.0)
         completed: list[dict[str, Any]] = []
         reset_indices: list[int] = []
-        use_2a_v1 = bool(agent.polish_mode)
-        early_c3_start = int(getattr(agent, "early_c3_start_updates", PPO_EARLY_C3_START_UPDATES))
-        use_c3 = bool(use_2a_v1 or (early_c3_start >= 0 and int(agent.total_updates) >= early_c3_start))
+        use_2a_v1 = bool(agent.use_2a_v1_shaping)
+        use_c3 = bool(agent.c3_active)
         risk_rows = risk_states.tolist()
 
         for idx, env in enumerate(self.envs):
@@ -2853,6 +3127,8 @@ class ParallelPPORunner:
             all_penalties = [str(item) for item in info.get("penalty_reasons", [])] + extra_penalties
             step_rewards[idx] = float(shaped_reward)
             step_dones[idx] = 1.0 if done else 0.0
+            if is_endgame or (done and reason != "victory"):
+                step_eg_or_death[idx] = 1.0
             self.episode_rewards[idx] += float(shaped_reward)
 
             step_num = int(info.get("steps", env.step_count))
@@ -2943,6 +3219,49 @@ class ParallelPPORunner:
         self.h_states.copy_(h_next)
         if reset_indices:
             self.h_states[:, reset_indices, :] = 0.0
+
+        if agent.sac_active:
+            assert h_in_snap is not None
+            cur_s = states
+            cur_m = maps_nhwc
+            next_s = None
+            next_m = None
+            next_pd = None
+            if agent.sac_chunk_completing():
+                cur_s = states.copy()
+                cur_m = maps_nhwc.copy()
+                next_s, next_m = self._fill_batch_obs_nhwc(agent)
+                next_pd = self.prev_dones.copy()
+            ready_sac = agent.record_sac_step(
+                cur_s,
+                cur_m,
+                actions,
+                step_rewards,
+                step_dones,
+                prev_dones_step,
+                h_in_snap,
+                step_eg_or_death,
+                next_states=next_s,
+                next_maps_nhwc=next_m,
+                next_prev_dones=next_pd,
+            )
+            if ready_sac:
+                agent.optimize_sac_cycle()
+                if (
+                    agent.sac_active
+                    and agent.sac_polish_active
+                    and self.suppress_stochastic_boards
+                    and int(agent.total_updates) >= self._next_sac_mine_upd
+                ):
+                    if self._run_sac_polish_mining(agent, should_abort=should_abort):
+                        self._next_sac_mine_upd = int(agent.total_updates) + int(SAC_POLISH_MINE_INTERVAL)
+                elif (not agent.sac_active) and agent.polish_mode:
+                    # Только что перешли из SAC-v3 в PPO-Polish (no2a): сбрасываем состояние майнинга для чистой Фазы 2
+                    self._sac_polish_initialized = False
+                    self._polish_mining_initialized = False
+                    self._polish_sweep_idx = 0
+                    self.suppress_stochastic_boards.clear()
+            return completed
 
         agent.store_rollout_step(
             states,

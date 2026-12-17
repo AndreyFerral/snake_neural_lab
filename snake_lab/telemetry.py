@@ -232,11 +232,18 @@ def build_reward_rules_payload(
     *,
     polish_mode: bool = False,
     c3_active: bool = False,
+    training_stage: str = "ppo",
+    sac_polish_mode: bool = False,
+    polish_no2a: bool = False,
+    early_c3_start: int = 2000,
 ) -> dict[str, Any]:
     is_smart = str(mode) == "smart"
     is_ppo = (not is_smart) and str(agent_kind) == "ppo"
+    is_sac_stage = is_ppo and str(training_stage) == "sac"
+    is_sac_polish = is_sac_stage and bool(sac_polish_mode)
     is_ppo_polish = is_ppo and bool(polish_mode)
-    is_ppo_c3 = is_ppo and (is_ppo_polish or bool(c3_active))
+    is_2a_active = bool((is_ppo_polish and not polish_no2a) or is_sac_polish)
+    is_ppo_c3 = is_ppo and (is_ppo_polish or is_sac_polish or bool(c3_active))
 
     base_victory = float(REWARD_CATALOG.get("victory", {}).get("value", 10.0))
     bonuses: list[dict[str, Any]] = [
@@ -299,8 +306,8 @@ def build_reward_rules_payload(
                 "value": _format_rule_value(item.get("value")),
                 "active": True,
             }
-            if is_ppo_polish and penalty_id == "tail_loss":
-                entry["formula"] = "Polish 2A-v1: включая добровольные tb=1 яблоки"
+            if is_2a_active and penalty_id == "tail_loss":
+                entry["formula"] = "2A-v1: включая добровольные tb=1 яблоки"
                 entry["polish"] = True
             elif is_ppo_c3 and penalty_id == "tail_close":
                 entry["formula"] = "C3: снимается при спасительном пропуске расколотого яблока"
@@ -312,9 +319,9 @@ def build_reward_rules_payload(
                     "label": "Яблоко в замок",
                     "short_label": "Замок",
                     "value": _format_rule_value(-PPO_SPLIT_APPLE_LOCK_PENALTY),
-                    "formula": "C3 (с u2000): нетто -2 (-6 поверх +4) за расколотое яблоко при наличии безопасного обхода с большим tcr",
+                    "formula": f"C3 (с u{int(early_c3_start)}): нетто -2 (-6 поверх +4) за расколотое яблоко при наличии безопасного обхода с большим tcr",
                     "active": True,
-                    "polish": is_ppo_polish,
+                    "polish": bool(is_ppo_polish or is_sac_polish),
                 })
             penalties.append({
                 "id": "hunger_critical",
@@ -336,16 +343,24 @@ def build_reward_rules_payload(
     note = ""
     if is_smart:
         note = "Только инференс .h5 — модель не обучается."
+    elif is_ppo_polish and polish_no2a:
+        note = "PPO-Polish (no2a): активны C3 (замки [1,1]) + soft A1b + PONR 10×10 (без -12 на tb=1 яблоки для защиты 15×15/25×25)."
     elif is_ppo_polish:
         note = "Polish: активны 2A-v1 (tb=1 яблоки) + C3 (замки [1,1]) + soft A1b (сжатие tb=0 логитов в эндшпиле)."
+    elif is_sac_polish:
+        note = "SAC-Polish (4000→5000): охлаждение SAC-v3 + 2A-v1 + C3 + PONR-майнинг перед переходом в PPO-Polish."
+    elif is_sac_stage and is_ppo_c3:
+        note = f"SAC-v3 + C3 (с u{int(early_c3_start)}): off-policy Soft Tree-Backup(0.85) и защита от замков [1,1]."
+    elif is_sac_stage:
+        note = "SAC-v3 База (0→5000): общий бэкбон 86.3K + Soft Tree-Backup(0.85), переход в PPO-Polish после u5000."
     elif is_ppo_c3:
-        note = "База + C3 (с u2000): активна защита от замков [1,1] в эндшпиле."
+        note = f"База + C3 (с u{int(early_c3_start)}): активна защита от замков [1,1] в эндшпиле."
 
     return {
         "bonuses": bonuses,
         "penalties": penalties,
         "note": note,
-        "polish_mode": is_ppo_polish,
+        "polish_mode": bool(is_ppo_polish or is_sac_polish),
     }
 
 

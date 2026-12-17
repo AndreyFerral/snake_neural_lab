@@ -1250,6 +1250,90 @@ class TestAgents(unittest.TestCase):
         restored_legacy.import_checkpoint(legacy_ckpt)
         self.assertEqual(restored_legacy._critic_warmup_updates, 6)
 
+    def test_gen4_sac_v3_to_ppo_no2a_pipeline_and_checkpoint_roundtrip(self) -> None:
+        from snake_lab.sac import SAC_BASE_UPDATES, SAC_EARLY_C3_START_UPDATES, SAC_HANDOFF_CRITIC_WARMUP
+        from snake_lab.telemetry import build_reward_rules_payload
+
+        torch.manual_seed(17)
+        np.random.seed(17)
+        agent = PPOAgent(
+            device=torch.device("cpu"),
+            num_envs=4,
+            rollout_steps=8,
+            chunk_len=4,
+            minibatch_chunks=2,
+            use_sac_base=True,
+            polish_start_updates=1,
+            polish_min_fill=0.0,
+            sac_buf_capacity=128,
+            sac_utd=2,
+        )
+        self.assertEqual(agent.param_count(), 86264)
+        self.assertTrue(agent.sac_active)
+        self.assertTrue(agent.polish_no2a)
+        self.assertEqual(agent.early_c3_start_updates, SAC_EARLY_C3_START_UPDATES)
+        self.assertFalse(agent.use_2a_v1_shaping)
+
+        # Default SAC base schedule check
+        default_sac = PPOAgent(device=torch.device("cpu"), use_sac_base=True)
+        self.assertEqual(default_sac.polish_start_updates, SAC_BASE_UPDATES)
+        self.assertEqual(default_sac.early_c3_start_updates, SAC_EARLY_C3_START_UPDATES)
+        self.assertIsNone(default_sac._sac_ctrl)  # Lazy allocation: 0 extra RAM before training
+
+        # Run 32 steps to fill 1 SAC window and verify mid-SAC checkpoint roundtrip
+        runner = ParallelPPORunner(4, 10, env_factory=SnakeEnv, replay_env_count=0, gru_dim=agent.gru_dim)
+        agent.polish_start_updates = 2  # stay in SAC on cycle 1, handoff on cycle 2
+        for _ in range(64):
+            runner.step_alive(agent)
+        self.assertEqual(agent.total_updates, 1)
+        self.assertTrue(agent.sac_active)
+        self.assertIsNotNone(agent._sac_ctrl)
+        self.assertTrue(np.isfinite(agent.last_loss))
+
+        mid_ckpt = agent.export_checkpoint()
+        self.assertEqual(mid_ckpt["training_stage"], "sac")
+        self.assertIn("sac_state", mid_ckpt)
+        restored_sac = PPOAgent(device=torch.device("cpu"), use_sac_base=True, sac_buf_capacity=128, sac_utd=2)
+        restored_sac.import_checkpoint(mid_ckpt)
+        self.assertTrue(restored_sac.sac_active)
+        self.assertEqual(restored_sac.total_updates, 1)
+        self.assertIsNotNone(restored_sac._sac_ctrl)
+
+        # Next 64 steps trigger cycle 2 and automatic handoff SAC -> PPO-Polish (no2a)
+        for _ in range(64):
+            runner.step_alive(agent)
+        self.assertEqual(agent.total_updates, 2)
+        self.assertFalse(agent.sac_active)
+        self.assertEqual(agent.training_stage, "ppo")
+        self.assertTrue(agent.polish_mode)
+        self.assertTrue(agent.polish_no2a)
+        self.assertIsNone(agent._sac_ctrl)
+        self.assertEqual(agent._critic_warmup_updates, SAC_HANDOFF_CRITIC_WARMUP)
+        self.assertFalse(agent.use_2a_v1_shaping)
+        self.assertTrue(agent.c3_active)
+
+        # Subsequent steps run PPO-Polish (no2a) updates cleanly
+        runner._polish_mining_initialized = True
+        for _ in range(9):
+            runner.step_alive(agent)
+        self.assertGreaterEqual(agent.total_updates, 3)
+        self.assertGreaterEqual(agent.polish_updates, 1)
+        self.assertTrue(np.isfinite(agent.last_loss))
+
+        # Reset returns cleanly to Stage 1 SAC
+        agent.reset_progress_tracker(keep_best_snapshot=False)
+        self.assertTrue(agent.sac_active)
+        self.assertFalse(agent.polish_mode)
+        self.assertIsNone(agent._sac_ctrl)
+
+        # Telemetry reward rules reflect SAC, SAC-Polish, and PPO-Polish (no2a)
+        r_sac = build_reward_rules_payload("ppo", "ai", polish_mode=False, c3_active=False, training_stage="sac")
+        self.assertIn("SAC-v3", r_sac["note"])
+        r_no2a = build_reward_rules_payload("ppo", "ai", polish_mode=True, c3_active=True, polish_no2a=True)
+        self.assertIn("no2a", r_no2a["note"])
+        tl_entry = next(p for p in r_no2a["penalties"] if p["id"] == "tail_loss")
+        self.assertNotIn("2A-v1", str(tl_entry.get("formula", "")))
+
 
 if __name__ == "__main__":
     unittest.main()
